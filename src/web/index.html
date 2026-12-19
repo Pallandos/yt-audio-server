@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pear Audio Server</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>Pear Audio Server <span class="tag">POC</span></h1>
+        <p class="muted">
+          Audio-only YouTube Music stream from your server to this device.
+        </p>
+      </div>
+      <div id="health" class="health" aria-live="polite">Checking status…</div>
+    </header>
+
+    <main class="layout">
+      <section class="card player">
+        <div class="now-playing">
+          <div class="art-wrap">
+            <img id="currentThumb" alt="" hidden />
+            <div id="artPlaceholder" class="art-placeholder">♪</div>
+          </div>
+          <div class="now-meta">
+            <span class="eyebrow">Now playing</span>
+            <h2 id="currentTitle">Nothing playing</h2>
+            <p id="currentArtists" class="muted">Add a track from search to begin.</p>
+            <p id="currentAlbum" class="muted small"></p>
+          </div>
+        </div>
+        <audio id="audio" controls preload="metadata"></audio>
+        <div class="controls">
+          <button id="btnPrev" type="button" class="btn secondary">Previous</button>
+          <button id="btnToggle" type="button" class="btn primary">Play</button>
+          <button id="btnNext" type="button" class="btn secondary">Next</button>
+          <span class="flex-spacer"></span>
+          <button id="btnClear" type="button" class="btn ghost">Clear queue</button>
+        </div>
+        <p id="hint" class="hint" role="status"></p>
+      </section>
+
+      <section class="card search">
+        <h3>Search YouTube Music</h3>
+        <form id="searchForm" class="search-form">
+          <input
+            id="searchInput"
+            type="search"
+            placeholder="Song, artist, album…"
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="btn primary">Search</button>
+        </form>
+        <div id="searchResults" class="results"></div>
+      </section>
+
+      <section class="card queue">
+        <div class="section-head">
+          <h3>Queue <span id="queueCount" class="count">0</span></h3>
+          <span class="muted small">Shared server session</span>
+        </div>
+        <ol id="queueList" class="queue-list"></ol>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
