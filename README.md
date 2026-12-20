@@ -6,14 +6,34 @@ streams only audio bytes to a browser or any HTTP client on another device. It
 runs headlessly (home server, VPS, or Raspberry Pi) without Electron, a display
 server, or a desktop environment.
 
-## Requirements
+## Docker deployment (recommended)
+
+Docker is the preferred deployment method. The published image bundles Node.js,
+ffmpeg and the built web client, runs as a non-root user, and keeps state and
+cache in a volume.
+
+```bash
+cp .env.example .env    # set YT_AUDIO_VERSION, and preferably AUTH_TOKEN
+docker compose up -d
+```
+
+Open `http://127.0.0.1:26539`, or
+`http://127.0.0.1:26539/?token=YOUR_TOKEN` if `AUTH_TOKEN` is set. See
+[Docker deployment](docs/docker.md) for Compose overrides, local builds,
+YouTube cookies, upgrades and CI publishing.
+
+## Running from source
+
+Intended for development or custom setups.
+
+### Requirements
 
 - Node.js 22+
 - Optional: `ffmpeg` with `libmp3lame` (only needed when YouTube returns no
   audio-only format for a track)
 - Optional: YouTube cookies for reliable streaming
 
-## Install and run
+### Install and run
 
 ```bash
 cd yt-audio-server
@@ -37,6 +57,7 @@ npm run start:prod
 ## Documentation
 
 - [Documentation index](docs/README.md)
+- [Docker deployment (recommended)](docs/docker.md)
 - [Setup and configuration](docs/setup.md)
 - [API reference](docs/api.md)
 - [Architecture](docs/architecture.md)

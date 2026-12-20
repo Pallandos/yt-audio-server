@@ -24,6 +24,13 @@ cookies and tokens and only reports whether they are configured.
 
 ## Deployment
 
+**Docker is the recommended deployment method.** Use the published image and
+Compose files as described in [Docker deployment](docker.md). The container
+runs as a non-root user, bundles ffmpeg, binds the host port to `127.0.0.1`
+by default and keeps state and cache in a `/data` volume.
+
+Running from source (development or custom setups):
+
 - Requires Node.js 22+ (tested on Node 24). Install ffmpeg only if tracks may
   lack audio-only formats; the fallback uses `libmp3lame`.
 - For a production-style run:
@@ -41,7 +48,8 @@ npm run start:prod
 - `SIGINT` and `SIGTERM` trigger graceful shutdown: the HTTP server is closed
   and the process exits, with a 2-second forced-exit fallback.
 - Behind a reverse proxy, set `HOST=127.0.0.1` to avoid exposing the Node
-  process directly. The built-in server has no rate limiting, TLS, or user
+  process directly (inside the Docker container keep `HOST=0.0.0.0` and use
+  `BIND_ADDR` instead). The built-in server has no rate limiting, TLS, or user
   accounts.
 
 ## Diagnostics
@@ -64,16 +72,17 @@ npm run start:prod
 
 ```text
 data/
-  state.json               persisted queue snapshot: { queue, currentIndex }
+  state.sqlite             SQLite queue database (state.json is read once for migration)
   cache/<videoId>.mp3      transcoded audio files for combined-only tracks
 ```
 
-- `state.json` is written atomically via a temporary file and rename. On
-  startup the queue is restored with playback paused; invalid entries are
-  filtered out.
-- Transcode cache files persist until removed externally; there is no built-in
-  eviction or cleanup command. Deleting `data/cache/` is safe when no requests
-  are in flight.
+- Queue state is stored in SQLite (`state.sqlite`); on startup the queue is
+  restored with playback paused and invalid entries are filtered out. In the
+  container this lives in the `/data` volume.
+- Transcode cache files are evicted when they exceed `CACHE_MAX_AGE_MS`
+  (default 7 days) or `CACHE_MAX_BYTES` (default 512 MiB); set
+  `CACHE_MAX_AGE_MS=0` to disable age eviction. Deleting `data/cache/` is safe
+  when no requests are in flight.
 - Resolved stream URLs and per-video PoTokens are held only in memory and are
   lost on restart.
 

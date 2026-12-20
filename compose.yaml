@@ -1,26 +1,19 @@
 services:
   yt-audio:
-    build: .
-    image: yt-audio-server:latest
+    image: ghcr.io/pallandos/yt-audio-server:${YT_AUDIO_VERSION:?set YT_AUDIO_VERSION in .env}
     restart: unless-stopped
     env_file:
       - .env
     environment:
       HOST: 0.0.0.0
-      PORT: 26539
+      PORT: ${PORT:-26539}
       DATA_DIR: /data
     ports:
       # Bind to localhost by default; put a TLS reverse proxy in front, or set
       # BIND_ADDR=0.0.0.0 for a trusted LAN/VPN.
-      - "${BIND_ADDR:-127.0.0.1}:${PORT:-26539}:26539"
+      - "${BIND_ADDR:-127.0.0.1}:${PORT:-26539}:${PORT:-26539}"
     volumes:
       - yt-audio-data:/data
-    healthcheck:
-      test: ["CMD", "node", "scripts/healthcheck.mjs"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
 
 volumes:
   yt-audio-data:
