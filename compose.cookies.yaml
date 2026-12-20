@@ -1,0 +1,10 @@
+services:
+  yt-audio:
+    environment:
+      YT_COOKIE_FILE: /run/secrets/youtube-cookies
+    secrets:
+      - youtube-cookies
+
+secrets:
+  youtube-cookies:
+    file: ${YT_COOKIE_HOST_FILE:-./cookies.txt}

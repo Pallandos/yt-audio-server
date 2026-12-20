@@ -28,10 +28,10 @@ RUN apt-get update \
     && mkdir -p /data \
     && chown -R yt-audio:yt-audio /app /data
 
-COPY --from=build --chown=yt-audio:yt-audio /app/package.json /app/package-lock.json ./
+COPY --from=build --chown=yt-audio:yt-audio /app/package.json ./
 COPY --from=build --chown=yt-audio:yt-audio /app/node_modules ./node_modules
 COPY --from=build --chown=yt-audio:yt-audio /app/dist ./dist
-COPY --from=build --chown=yt-audio:yt-audio /app/scripts ./scripts
+COPY --from=build --chown=yt-audio:yt-audio /app/scripts/healthcheck.mjs ./scripts/healthcheck.mjs
 
 USER yt-audio
 EXPOSE 26539
