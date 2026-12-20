@@ -7,10 +7,13 @@ Electron or the Pear Desktop application and needs no display server.
 
 ## Documentation
 
+- [Docker deployment](docker.md) — **recommended deployment method**: image,
+  Compose files, configuration, persistent data, upgrades, security, health
+  checks and CI publishing.
 - [Architecture](architecture.md) — request flow, module map, process lifecycle
   and design constraints.
-- [Setup](setup.md) — requirements, install, build, scripts, environment
-  variables and cookie configuration.
+- [Setup](setup.md) — reference for requirements, running from source, build,
+  scripts, environment variables and cookie configuration.
 - [API](api.md) — authentication, REST endpoints, payloads, error codes, SSE
   events and stream Range behavior.
 - [Streaming](streaming.md) — YouTube client, BotGuard PoTokens, search, format
@@ -24,10 +27,24 @@ Electron or the Pear Desktop application and needs no display server.
 - [Operations](operations.md) — security posture, deployment guidance,
   sensitive data and diagnostics.
 
-## Quick start
+## Quick start (Docker, recommended)
+
+Docker is the preferred way to run YT Audio Server. Copy `.env.example` to
+`.env`, set `YT_AUDIO_VERSION` and preferably `AUTH_TOKEN`, then start Compose:
+
+```bash
+cp .env.example .env
+docker compose up -d
+```
+
+Open `http://127.0.0.1:26539/?token=YOUR_TOKEN` when `AUTH_TOKEN` is set. See
+[Docker deployment](docker.md) for local builds, cookies, upgrades and
+configuration.
+
+## Quick start from source
 
 Requires Node.js 22 or newer. ffmpeg is optional unless YouTube returns no
-audio-only format for a track.
+audio-only format for a track. Intended for development or custom setups.
 
 ```bash
 npm install

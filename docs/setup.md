@@ -1,6 +1,11 @@
 # Setup
 
-## Requirements
+> **Docker is the recommended deployment method.** See
+> [Docker deployment](docker.md) for the published image and Compose setup.
+> The instructions below cover running from source for development or custom
+> setups; most settings and cookie formats apply equally inside the container.
+
+## Requirements (running from source)
 
 - Node.js **22+** (tested on Node 24).
 - `ffmpeg` on the server **only if** YouTube does not return an audio-only
