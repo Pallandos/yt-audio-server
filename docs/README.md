@@ -1,0 +1,42 @@
+# Pear Audio Server documentation
+
+Pear Audio Server is a standalone, audio-only YouTube Music streaming server.
+A plain Node.js service resolves YouTube Music metadata and streams only audio
+bytes to a browser or any HTTP client on another device. It does not import
+Electron or the Pear Desktop application and needs no display server.
+
+## Documentation
+
+- [Architecture](architecture.md) — request flow, module map, process lifecycle
+  and design constraints.
+- [Setup](setup.md) — requirements, install, build, scripts, environment
+  variables and cookie configuration.
+- [API](api.md) — authentication, REST endpoints, payloads, error codes, SSE
+  events and stream Range behavior.
+- [Streaming](streaming.md) — YouTube client, BotGuard PoTokens, search, format
+  selection, Range proxying, refresh logic and ffmpeg fallback.
+- [Player and persistence](player.md) — data model, `SessionStore` queue
+  semantics, JSON persistence and change events.
+- [Web client](web-client.md) — the built-in vanilla HTML/JS player, auth flow,
+  audio state sync and UI behavior.
+- [Development](development.md) — tests, typecheck, probe script, conventions,
+  known limitations and next steps.
+- [Operations](operations.md) — security posture, deployment guidance,
+  sensitive data and diagnostics.
+
+## Quick start
+
+Requires Node.js 22 or newer. ffmpeg is optional unless YouTube returns no
+audio-only format for a track.
+
+```bash
+npm install
+cp .env.example .env
+npm run dev
+```
+
+Open `http://localhost:26539` on the server, or `http://<server-ip>:26539` from
+another device. If you set `AUTH_TOKEN`, open
+`http://<server-ip>:26539/?token=YOUR_TOKEN`.
+
+See [Setup](setup.md) for configuration and production builds.

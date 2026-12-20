@@ -1,0 +1,224 @@
+# API
+
+The server exposes a JSON REST API, a Server-Sent Events endpoint, an audio
+stream endpoint, and static web UI files. All API responses use
+`Cache-Control: no-store`.
+
+## Authentication
+
+When `AUTH_TOKEN` is configured, every `/api/*` request passes through an
+authorization middleware (`src/http/auth.ts`). A request is accepted if either:
+
+- the `Authorization` header starts with `Bearer ` and the remaining token
+  matches, or
+- the `token` query parameter matches.
+
+Comparison is length-checked and uses `timingSafeEqual`. Unauthorized requests
+receive HTTP 401:
+
+```json
+{ "error": { "code": "UNAUTHORIZED", "message": "Missing or invalid token" } }
+```
+
+The web client passes the query token to `<audio>` and `EventSource` requests
+because those APIs cannot set arbitrary headers. When `AUTH_TOKEN` is unset,
+all requests are allowed.
+
+## Responses and errors
+
+Successful responses are JSON objects (`src/http/response.ts`). Errors use the
+shape:
+
+```json
+{ "error": { "code": "BAD_INDEX", "message": "index must be a non-negative integer" } }
+```
+
+`AppError` status/code pairs are returned directly. Unhandled errors are logged
+and return HTTP 500 with code `INTERNAL_ERROR` and message
+`Internal server error`.
+
+Codes currently in use:
+
+- `UNAUTHORIZED` (401)
+- `BAD_JSON`, `BAD_INDEX`, `BAD_TRACK`, `BAD_QUERY`, `BAD_VIDEO_ID` (400)
+- `TRACK_NOT_FOUND` (404)
+- `TRACK_NOT_PLAYABLE`, `NO_AUDIO_FORMAT` (422)
+- `YT_UNAVAILABLE` (503)
+- `YT_SEARCH_FAILED`, `YT_INFO_FAILED`, `DECIPHER_FAILED`, `UPSTREAM_FAILED`,
+  `UPSTREAM_EMPTY`, `TRANSCODE_FAILED` (502)
+- `INTERNAL_ERROR` (500)
+
+## Endpoints
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Server status, YouTube init state, cookie/PoToken flags, ffmpeg availability, current track. |
+| `GET` | `/api/state` | Full player state: queue, current index/track, `isPlaying`. |
+| `GET` | `/api/queue` | Alias of `/api/state`. |
+| `GET` | `/api/search?q=...` | Search YouTube Music songs; returns normalized tracks. |
+| `POST` | `/api/queue` | Add `{ "track": Track }` or `{ "videoId": "..." }`; optional `playNext: true`. |
+| `DELETE` | `/api/queue/:index` | Remove a queue entry. |
+| `POST` | `/api/queue/move` | Move `{ "from": n, "to": m }`. |
+| `POST` | `/api/queue/clear` | Clear the queue. |
+| `POST` | `/api/player/play` | Set playing; optional JSON body `{ "index": n }` selects a track and plays it. |
+| `POST` | `/api/player/pause` | Pause. |
+| `POST` | `/api/player/next` | Advance to the next track and play. |
+| `POST` | `/api/player/previous` | Go to the previous track and play. |
+| `POST` | `/api/player/ended` | Called by the client when a track ends; advances the queue and stops at the end. |
+| `GET` | `/api/events` | Server-Sent Events stream; sends `state` events on every change. |
+| `GET` | `/api/stream/:videoId` | Audio-only stream; supports a single `Range: bytes=...` request. |
+
+Static routes: `/` (`index.html`), `/app.js`, `/style.css` (all
+`Cache-Control: no-cache`), and `/favicon.ico` (204). If the web UI files are
+missing, `/` returns 500 and the asset routes return 404.
+
+### State payload
+
+`GET /api/state`, `GET /api/queue`, queue/player mutations, and SSE `state`
+events all use the same payload: the session state plus `currentTrack`:
+
+```json
+{
+  "queue": [
+    {
+      "videoId": "qe8Q7mjxjig",
+      "title": "Veridis Quo",
+      "artists": ["Daft Punk"],
+      "album": "Discovery",
+      "duration": 345,
+      "thumbnail": "https://..."
+    }
+  ],
+  "currentIndex": 0,
+  "isPlaying": false,
+  "updatedAt": "2026-01-01T00:00:00.000Z",
+  "currentTrack": { "...": "same Track shape or null" }
+}
+```
+
+A `Track` has `videoId` (11 characters matching `[A-Za-z0-9_-]`), `title`,
+`artists` (string array, defaults to `["Unknown artist"]`), optional
+`album` (`string | null`), `duration` (seconds, non-negative integer), and
+optional `thumbnail` (`string | null`).
+
+### Health
+
+`GET /api/health` returns:
+
+```json
+{
+  "ok": true,
+  "service": "pear-audio-server",
+  "version": "0.1.0",
+  "authEnabled": false,
+  "youtube": { "state": "ready", "cookieConfigured": false, "poTokenConfigured": true, "visitorData": "..." },
+  "ffmpeg": true,
+  "stream": { "audioPreference": "aac" },
+  "current": null
+}
+```
+
+`youtube.state` is one of `idle`, `initializing`, `ready` (with
+`cookieConfigured`, `poTokenConfigured`, optional `visitorData`), or `error`
+(with `message`). `ffmpeg` reports whether the configured ffmpeg executable
+responds to `-version`.
+
+### Search
+
+`GET /api/search?q=QUERY`
+
+- `q` is trimmed and must be 1–200 characters (`400 BAD_QUERY` otherwise).
+- Result list is capped at 25 tracks.
+- Requires the YouTube client to be ready; initialization failure returns
+  `503 YT_UNAVAILABLE`.
+- Upstream failures return `502 YT_SEARCH_FAILED`.
+
+### Queue mutations
+
+`POST /api/queue` accepts `{ "track": Track }` or `{ "videoId": "..." }`, with
+optional `playNext: true`.
+
+- If `track` is present and valid, it is used directly. Track fields are
+  sanitized: title trimmed and capped at 500 characters, up to 20 non-empty
+  artists, album trimmed/capped or `null`, duration rounded and clamped at 0,
+  thumbnail accepted only if it starts with `http`.
+- Otherwise `videoId` is validated and metadata is fetched from YouTube Music
+  via `getTrackInfo` (`400 BAD_TRACK` if neither is valid).
+- `playNext: true` inserts after the current track when one is selected;
+  otherwise the track is appended.
+- The resulting state payload is returned.
+
+`DELETE /api/queue/:index` requires a non-negative integer index (`400
+BAD_INDEX`); an out-of-range index is also `400 BAD_INDEX`.
+
+`POST /api/queue/move` reads numeric `from` and `to`; both must be integers in
+range (`400 BAD_INDEX` otherwise). Moving within the queue keeps the currently
+selected track selected.
+
+`POST /api/queue/clear` empties the queue, resets `currentIndex` to `-1` and
+`isPlaying` to `false`.
+
+### Player controls
+
+- `POST /api/player/play`: if the body is non-empty JSON with an `index`
+  field, selects and plays that index (`400 BAD_JSON` for invalid JSON, `400
+  BAD_INDEX` for a non-integer/out-of-range index). With an empty body (or a
+  body without `index`) it sets `isPlaying` to `true`.
+- `POST /api/player/pause`: sets `isPlaying` to `false`.
+- `POST /api/player/next`: advances one track and plays; at the last track it
+  stops playback instead of wrapping.
+- `POST /api/player/previous`: moves back one track and plays; at the first
+  track it leaves the index unchanged.
+- `POST /api/player/ended`: same as `next`; called by the client on audio end.
+
+### Events (SSE)
+
+`GET /api/events` returns `text/event-stream; charset=utf-8` with
+`Cache-Control: no-cache, no-transform` and `Connection: keep-alive`.
+
+- An initial `state` event is sent immediately.
+- Every `SessionStore` change emits `event: state` followed by
+  `data: <state payload>` JSON.
+- A `: ping` comment heartbeat is sent every 15 seconds.
+- The session listener, heartbeat interval, and abort listener are cleaned up
+  when the request aborts or the stream is cancelled.
+
+### Audio stream
+
+`GET /api/stream/:videoId`
+
+- `videoId` must be a valid 11-character YouTube id (`400 BAD_VIDEO_ID`).
+- Supports a single `Range: bytes=start-end` style request (`bytes=N-`,
+  `bytes=-N`, `bytes=N-M`). Malformed or multi-range headers return 416 with
+  `Accept-Ranges: bytes`.
+- A ranged request returns `206 Partial Content` with `Content-Range`; a full
+  request returns `200` with `Content-Length` when the total size is known.
+  Unsatisfiable ranges return `416`, including `Content-Range: bytes */<size>`
+  when the size is known.
+- Response headers include `Content-Type` (the upstream audio MIME type, or
+  `audio/mpeg` for transcoded tracks), `Accept-Ranges: bytes`, and
+  `Cache-Control: no-store`.
+- Only audio bytes are returned. Proxied tracks stream directly from
+  googlevideo; combined-only tracks are transcoded to a cached MP3 before
+  serving.
+- Errors can surface as `422 TRACK_NOT_PLAYABLE`, `422 NO_AUDIO_FORMAT`,
+  `502 YT_INFO_FAILED`, `502 DECIPHER_FAILED`, `502 UPSTREAM_FAILED`,
+  `502 UPSTREAM_EMPTY`, or `502 TRANSCODE_FAILED`. See
+  [Streaming](streaming.md) for details.
+
+Example:
+
+```bash
+curl -H "Authorization: Bearer $AUTH_TOKEN" \
+  "http://localhost:26539/api/search?q=daft%20punk%20veridis%20quo"
+
+curl -H "Authorization: Bearer $AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"videoId":"qe8Q7mjxjig"}' \
+  http://localhost:26539/api/queue
+
+curl -H "Authorization: Bearer $AUTH_TOKEN" \
+  -H "Range: bytes=0-2047" \
+  -o /tmp/chunk.m4a \
+  "http://localhost:26539/api/stream/qe8Q7mjxjig"
+```
