@@ -1,5 +1,5 @@
 {
-  "name": "pear-audio-server",
+  "name": "yt-audio-server",
   "version": "0.1.0",
   "private": true,
   "description": "Standalone audio-only YouTube Music streaming server POC",

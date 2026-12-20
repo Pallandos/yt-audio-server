@@ -1,4 +1,4 @@
-# Pear Audio Server
+# YT Audio Server
 
 A standalone, audio-only YouTube Music streaming server. Instead of running
 the Electron desktop app on a machine and capturing its audio output, a plain
@@ -29,7 +29,7 @@ and this package does not import Electron or the desktop app's plugin system.
 ## Architecture
 
 ```text
-Browser / HTTP client                     audio-server (Node.js)
+Browser / HTTP client                     yt-audio-server (Node.js)
 ─────────────────────                     ─────────────────────
  GET / (web UI)          ───────────▶   Hono HTTP server (src/http)
  GET /api/search         ───────────▶   youtube/search.ts
@@ -96,7 +96,7 @@ Browser / HTTP client                     audio-server (Node.js)
 ### Directory layout
 
 ```text
-audio-server/
+yt-audio-server/
   Dockerfile, compose.yaml, .dockerignore
   scripts/
     probe.ts                live YouTube search/format/Range/stream diagnostic
@@ -147,7 +147,7 @@ audio-server/
 ## Quick start
 
 ```bash
-cd audio-server
+cd yt-audio-server
 npm install        # or pnpm install
 cp .env.example .env
 npm run dev        # or: npm start
@@ -172,12 +172,12 @@ npm run start:prod
 cp .env.example .env
 # Set AUTH_TOKEN (and optionally YT_COOKIE / YT_COOKIE_FILE) in .env
 docker compose up -d --build
-docker compose logs -f pear-audio
+docker compose logs -f yt-audio
 ```
 
 - The image installs `ffmpeg`, builds the TypeScript/web assets, and runs as a
-  non-root user (`pear`, UID 10001).
-- State and cache live in the named `pear-data` volume mounted at `/data`.
+  non-root user (`yt-audio`, UID 10001).
+- State and cache live in the named `yt-audio-data` volume mounted at `/data`.
 - The compose file binds to `127.0.0.1:26539` by default. Set
   `BIND_ADDR=0.0.0.0` only on a trusted LAN/VPN, or put a TLS reverse proxy in
   front.
@@ -224,10 +224,10 @@ The data volume contains `state.sqlite` (plus WAL sidecar files) and
 SQLite's online backup, for example:
 
 ```bash
-docker compose stop pear-audio
-docker run --rm -v pear-audio:/data -v "$PWD":/backup alpine \
-  tar czf /backup/pear-data-$(date +%F).tar.gz -C /data .
-docker compose start pear-audio
+docker compose stop yt-audio
+docker run --rm -v yt-audio-data:/data -v "$PWD":/backup alpine \
+  tar czf /backup/yt-audio-data-$(date +%F).tar.gz -C /data .
+docker compose start yt-audio
 ```
 
 `cache/` is disposable: it can be deleted at any time and will be regenerated

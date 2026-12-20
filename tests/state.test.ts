@@ -27,7 +27,7 @@ function track(id: string, title = id): Track {
 }
 
 test('playNext, reorder and next-at-end semantics are preserved', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-state-semantics-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-state-semantics-'));
   try {
     const session = new SessionStore(join(dir, 'state.sqlite'));
     session.addTrack(track('aaaaaaaaaaa', 'One'));
@@ -76,7 +76,7 @@ test('playNext, reorder and next-at-end semantics are preserved', () => {
 });
 
 test('legacy JSON snapshots migrate into SQLite once', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-state-migrate-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-state-migrate-'));
   const legacyPath = join(dir, 'state.json');
   try {
     writeFileSync(
@@ -135,7 +135,7 @@ test('legacy JSON snapshots migrate into SQLite once', () => {
 });
 
 test('corrupt state database is quarantined and recreated', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-state-corrupt-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-state-corrupt-'));
   const dbPath = join(dir, 'state.sqlite');
   try {
     writeFileSync(dbPath, 'not a sqlite database at all');
@@ -161,7 +161,7 @@ test('corrupt state database is quarantined and recreated', () => {
 });
 
 test('corrupt legacy snapshot is set aside without crashing', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-state-bad-json-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-state-bad-json-'));
   const legacyPath = join(dir, 'state.json');
   try {
     writeFileSync(legacyPath, '{definitely not json');

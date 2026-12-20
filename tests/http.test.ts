@@ -11,7 +11,7 @@ import { createApp } from '../src/http/server.js';
 import { SessionStore } from '../src/player/session.js';
 
 function testConfig(partial: Partial<Config> = {}): Config {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-audio-http-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-http-'));
   return {
     host: '127.0.0.1',
     port: 0,

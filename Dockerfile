@@ -23,17 +23,17 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 pear \
-    && useradd --system --uid 10001 --gid pear --home-dir /app --shell /usr/sbin/nologin pear \
+    && groupadd --system --gid 10001 yt-audio \
+    && useradd --system --uid 10001 --gid yt-audio --home-dir /app --shell /usr/sbin/nologin yt-audio \
     && mkdir -p /data \
-    && chown -R pear:pear /app /data
+    && chown -R yt-audio:yt-audio /app /data
 
-COPY --from=build --chown=pear:pear /app/package.json /app/package-lock.json ./
-COPY --from=build --chown=pear:pear /app/node_modules ./node_modules
-COPY --from=build --chown=pear:pear /app/dist ./dist
-COPY --from=build --chown=pear:pear /app/scripts ./scripts
+COPY --from=build --chown=yt-audio:yt-audio /app/package.json /app/package-lock.json ./
+COPY --from=build --chown=yt-audio:yt-audio /app/node_modules ./node_modules
+COPY --from=build --chown=yt-audio:yt-audio /app/dist ./dist
+COPY --from=build --chown=yt-audio:yt-audio /app/scripts ./scripts
 
-USER pear
+USER yt-audio
 EXPOSE 26539
 VOLUME ["/data"]
 

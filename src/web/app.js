@@ -1,7 +1,7 @@
 const params = new URLSearchParams(window.location.search);
-let token = params.get('token') || localStorage.getItem('pear-audio-token') || '';
+let token = params.get('token') || localStorage.getItem('yt-audio-token') || '';
 if (params.get('token')) {
-  localStorage.setItem('pear-audio-token', params.get('token'));
+  localStorage.setItem('yt-audio-token', params.get('token'));
   // Keep the token out of the address bar/history once it has been stored.
   params.delete('token');
   const remaining = params.toString();
@@ -106,7 +106,7 @@ function updateConnectionBanner() {
     connectionBanner.className = 'banner warn';
     bannerTitle.textContent = 'Server unreachable';
     bannerMessage.textContent =
-      'Cannot reach the Pear Audio Server. Check that it is running and that this device is on the same network, then retry.';
+      'Cannot reach the YT Audio Server. Check that it is running and that this device is on the same network, then retry.';
     tokenForm.hidden = true;
   } else {
     connectionBanner.hidden = true;
@@ -808,7 +808,7 @@ tokenForm.addEventListener('submit', (event) => {
     tokenInput.focus();
     return;
   }
-  localStorage.setItem('pear-audio-token', value);
+  localStorage.setItem('yt-audio-token', value);
   token = value;
   window.location.reload();
 });

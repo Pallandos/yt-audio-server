@@ -142,7 +142,7 @@ function createFixture(options: {
   config?: Partial<Config>;
   playerToken?: (videoId: string) => Promise<string | undefined>;
 }): StreamFixture {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-stream-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-stream-'));
   const config: Config = {
     host: '127.0.0.1',
     port: 0,
@@ -440,7 +440,7 @@ async function waitForFile(path: string, timeoutMs = 3000): Promise<void> {
 
 test('transcode streams progressively and caches the result', async () => {
   const upstream = await startUpstream((req, res) => serveRange(req, res, DATA));
-  const scriptDir = mkdtempSync(join(tmpdir(), 'pear-ffmpeg-'));
+  const scriptDir = mkdtempSync(join(tmpdir(), 'yt-audio-ffmpeg-'));
   const ffmpegPath = join(scriptDir, 'fake-ffmpeg.cjs');
   createFakeFfmpeg(ffmpegPath, false);
   const fixture = createFixture({
@@ -475,7 +475,7 @@ test('transcode streams progressively and caches the result', async () => {
 
 test('progressive transcode falls back to download-and-transcode', async () => {
   const upstream = await startUpstream((req, res) => serveRange(req, res, DATA));
-  const scriptDir = mkdtempSync(join(tmpdir(), 'pear-ffmpeg-fallback-'));
+  const scriptDir = mkdtempSync(join(tmpdir(), 'yt-audio-ffmpeg-fallback-'));
   const ffmpegPath = join(scriptDir, 'fake-ffmpeg.cjs');
   createFakeFfmpeg(ffmpegPath, true);
   const fixture = createFixture({
@@ -502,7 +502,7 @@ test('progressive transcode falls back to download-and-transcode', async () => {
 });
 
 test('fake ffmpeg helper itself responds to file mode', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-ffmpeg-selftest-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-ffmpeg-selftest-'));
   try {
     const scriptPath = join(dir, 'fake.cjs');
     createFakeFfmpeg(scriptPath, false);

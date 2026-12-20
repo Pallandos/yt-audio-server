@@ -94,7 +94,7 @@ test('parseCookieText handles raw headers, Netscape files and expired cookies', 
 });
 
 test('parseCookieSource reads cookie files and reports missing files', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-cookie-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-cookie-'));
   const previousLevel = process.env.LOG_LEVEL;
   setLogLevel('silent');
   try {

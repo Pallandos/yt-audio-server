@@ -21,7 +21,7 @@ import {
 import { StreamService } from '../src/youtube/stream.js';
 
 function testConfig(partial: Partial<Config> = {}): Config {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-youtube-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-youtube-'));
   return {
     host: '127.0.0.1',
     port: 0,

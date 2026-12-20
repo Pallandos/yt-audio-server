@@ -99,7 +99,7 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
     const ready = youtube.state === 'ready';
     return jsonResponse({
       ok: true,
-      service: 'pear-audio-server',
+      service: 'yt-audio-server',
       version: SERVICE_VERSION,
       authEnabled: Boolean(ctx.config.authToken),
       youtube,

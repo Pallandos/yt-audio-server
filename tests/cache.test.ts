@@ -34,7 +34,7 @@ test('planCacheEviction removes expired and oldest files over the limit', () => 
 });
 
 test('pruneCacheDir deletes expired/oversized mp3 files and stale temp files', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-cache-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-cache-'));
   try {
     mkdirSync(join(dir, 'nested'));
     writeFileSync(join(dir, 'a.mp3'), Buffer.alloc(100, 1));
