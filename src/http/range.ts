@@ -12,7 +12,7 @@ export function parseByteRange(
   size: number,
 ): ByteRange | null {
   if (!header) return null;
-  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
   if (!match) throw new RangeError('Unsupported Range header');
   const [, rawStart, rawEnd] = match;
   if (!rawStart && !rawEnd) throw new RangeError('Invalid Range header');
@@ -24,7 +24,10 @@ export function parseByteRange(
 
   if (!rawStart) {
     const suffixLength = Number(rawEnd);
-    if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+    if (
+      !Number.isSafeInteger(suffixLength) ||
+      suffixLength <= 0
+    ) {
       throw new RangeError('Invalid Range header');
     }
     start = Math.max(size - suffixLength, 0);
@@ -32,7 +35,10 @@ export function parseByteRange(
   } else {
     start = Number(rawStart);
     end = rawEnd ? Number(rawEnd) : size - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end)
+    ) {
       throw new RangeError('Invalid Range header');
     }
     if (start > end) throw new RangeError('Invalid Range header');
@@ -44,4 +50,22 @@ export function parseByteRange(
   }
 
   return { start, end };
+}
+
+/** Checks only the syntax of a single byte range when total size is unknown. */
+export function isValidRangeSyntax(header: string): boolean {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match) return false;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return false;
+  if (rawStart && !Number.isSafeInteger(Number(rawStart))) return false;
+  if (rawEnd && !Number.isSafeInteger(Number(rawEnd))) return false;
+  if (rawStart && rawEnd && Number(rawStart) > Number(rawEnd)) return false;
+  return true;
+}
+
+/** Returns true when a synthesized suffix range opens with a byte range. */
+export function isSuffixRange(header: string): boolean {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  return Boolean(match && !match[1] && match[2]);
 }

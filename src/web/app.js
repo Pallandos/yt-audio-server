@@ -2,6 +2,14 @@ const params = new URLSearchParams(window.location.search);
 let token = params.get('token') || localStorage.getItem('pear-audio-token') || '';
 if (params.get('token')) {
   localStorage.setItem('pear-audio-token', params.get('token'));
+  // Keep the token out of the address bar/history once it has been stored.
+  params.delete('token');
+  const remaining = params.toString();
+  window.history.replaceState(
+    null,
+    '',
+    `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`,
+  );
 }
 
 const $ = (id) => document.getElementById(id);
@@ -10,6 +18,8 @@ const audio = $('audio');
 const searchForm = $('searchForm');
 const searchInput = $('searchInput');
 const searchResults = $('searchResults');
+const searchStatus = $('searchStatus');
+const btnLoadMore = $('btnLoadMore');
 const queueList = $('queueList');
 const queueCount = $('queueCount');
 const currentTitle = $('currentTitle');
@@ -23,6 +33,15 @@ const btnToggle = $('btnToggle');
 const btnClear = $('btnClear');
 const hint = $('hint');
 const healthEl = $('health');
+const seekBar = $('seekBar');
+const currentTimeEl = $('currentTime');
+const durationTimeEl = $('durationTime');
+const playerStatus = $('playerStatus');
+const connectionBanner = $('connectionBanner');
+const bannerTitle = $('bannerTitle');
+const bannerMessage = $('bannerMessage');
+const tokenForm = $('tokenForm');
+const tokenInput = $('tokenInput');
 
 let appState = {
   queue: [],
@@ -33,6 +52,30 @@ let appState = {
 let loadedVideoId = null;
 let suppressAudioEvents = false;
 let suppressTimer = null;
+let authRequired = false;
+let offline = false;
+let isSeeking = false;
+
+let searchContinuation = null;
+let searchQuery = '';
+let searchLoading = false;
+let searchRequestId = 0;
+let searchResultCount = 0;
+
+let eventSource = null;
+let sseConnected = false;
+let sseRetryTimer = null;
+let sseRetryDelay = 1000;
+let lastSseEventAt = 0;
+
+class ApiError extends Error {
+  constructor(message, options = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = options.code || 'UNKNOWN';
+    this.status = options.status;
+  }
+}
 
 function withToken(url) {
   if (!token) return url;
@@ -43,15 +86,68 @@ function authHeaders() {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+function ensureEvents() {
+  if (authRequired) return;
+  if (!window.EventSource) return;
+  if (!eventSource && !sseRetryTimer) connectEvents();
+}
+
+function updateConnectionBanner() {
+  if (authRequired) {
+    connectionBanner.hidden = false;
+    connectionBanner.className = 'banner error';
+    bannerTitle.textContent = 'Authentication required';
+    bannerMessage.textContent = token
+      ? 'The server rejected the saved token. Enter the correct AUTH_TOKEN below.'
+      : 'This server requires AUTH_TOKEN. Enter it below or open this page with ?token=YOUR_TOKEN.';
+    tokenForm.hidden = false;
+  } else if (offline) {
+    connectionBanner.hidden = false;
+    connectionBanner.className = 'banner warn';
+    bannerTitle.textContent = 'Server unreachable';
+    bannerMessage.textContent =
+      'Cannot reach the Pear Audio Server. Check that it is running and that this device is on the same network, then retry.';
+    tokenForm.hidden = true;
+  } else {
+    connectionBanner.hidden = true;
+    tokenForm.hidden = true;
+  }
+}
+
+function setAuthRequired(value) {
+  if (authRequired === value) return;
+  authRequired = value;
+  if (value) stopEvents();
+  updateConnectionBanner();
+  if (!value) ensureEvents();
+}
+
+function setOffline(value) {
+  if (offline === value) return;
+  offline = value;
+  updateConnectionBanner();
+  if (!value) ensureEvents();
+}
+
 async function api(path, options = {}) {
-  const response = await fetch(withToken(path), {
-    ...options,
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...authHeaders(),
-      ...(options.headers || {}),
-    },
-  });
+  let response;
+  try {
+    response = await fetch(withToken(path), {
+      ...options,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...authHeaders(),
+        ...(options.headers || {}),
+      },
+    });
+  } catch {
+    setOffline(true);
+    throw new ApiError(
+      'Server unreachable. Check that the server is running and reachable.',
+      { code: 'NETWORK' },
+    );
+  }
+
   const text = await response.text();
   let data = null;
   if (text) {
@@ -64,8 +160,14 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const message =
       (data && data.error && data.error.message) || `HTTP ${response.status}`;
-    throw new Error(message);
+    const code = (data && data.error && data.error.code) || `HTTP_${response.status}`;
+    if (response.status === 401) {
+      setAuthRequired(true);
+    }
+    throw new ApiError(message, { code, status: response.status });
   }
+  setOffline(false);
+  if (authRequired) setAuthRequired(false);
   return data;
 }
 
@@ -79,6 +181,11 @@ function formatDuration(seconds) {
   const mins = Math.floor(total / 60);
   const secs = String(total % 60).padStart(2, '0');
   return `${mins}:${secs}`;
+}
+
+function formatTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  return formatDuration(Math.max(0, Math.floor(seconds))) || '0:00';
 }
 
 function el(tag, className, text) {
@@ -98,6 +205,49 @@ function trackMetaText(track) {
   return `${artists}${album}`;
 }
 
+function setPlayerStatus(text, state) {
+  playerStatus.textContent = text;
+  playerStatus.dataset.state = state || 'idle';
+}
+
+function updateSeekUi() {
+  const track = currentTrack();
+  if (!track) {
+    seekBar.value = '0';
+    seekBar.disabled = true;
+    currentTimeEl.textContent = '0:00';
+    durationTimeEl.textContent = '0:00';
+    return;
+  }
+  const duration =
+    Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : track.duration > 0
+        ? track.duration
+        : 0;
+  const current =
+    Number.isFinite(audio.currentTime) && audio.currentTime > 0
+      ? audio.currentTime
+      : 0;
+  if (!isSeeking) {
+    currentTimeEl.textContent = formatTime(current);
+    seekBar.value =
+      duration > 0
+        ? String(Math.round(Math.min(current / duration, 1) * 1000))
+        : '0';
+  }
+  durationTimeEl.textContent = formatTime(duration);
+  seekBar.disabled = duration <= 0;
+}
+
+function resetSeekUi(track) {
+  isSeeking = false;
+  seekBar.value = '0';
+  currentTimeEl.textContent = '0:00';
+  durationTimeEl.textContent = track ? formatTime(track.duration || 0) : '0:00';
+  seekBar.disabled = !track || !(track.duration > 0);
+}
+
 function setSuppressed(ms = 300) {
   suppressAudioEvents = true;
   if (suppressTimer) clearTimeout(suppressTimer);
@@ -114,6 +264,8 @@ function applyStateToAudio(state) {
     if (loadedVideoId !== track.videoId) {
       setSuppressed(800);
       loadedVideoId = track.videoId;
+      resetSeekUi(track);
+      setPlayerStatus('Loading…', 'loading');
       audio.src = withToken(`/api/stream/${track.videoId}`);
       audio.load();
     }
@@ -122,12 +274,15 @@ function applyStateToAudio(state) {
     loadedVideoId = null;
     audio.removeAttribute('src');
     audio.load();
+    resetSeekUi(null);
+    setPlayerStatus('Idle', 'idle');
   }
 
   if (state.isPlaying && track) {
     if (audio.paused) {
       setSuppressed(500);
       audio.play().catch(() => {
+        setPlayerStatus('Paused', 'paused');
         showHint(
           'Browser blocked autoplay. Tap the audio controls or Play to start.',
         );
@@ -136,6 +291,7 @@ function applyStateToAudio(state) {
   } else if (!audio.paused) {
     setSuppressed(300);
     audio.pause();
+    if (track) setPlayerStatus('Paused', 'paused');
   }
 }
 
@@ -168,6 +324,7 @@ function renderNowPlaying(state) {
   btnPrev.disabled = !track || state.currentIndex <= 0;
   btnNext.disabled = !track || state.currentIndex >= state.queue.length - 1;
   btnClear.disabled = state.queue.length === 0;
+  updateSeekUi();
 }
 
 function renderQueue(state) {
@@ -216,6 +373,27 @@ function renderQueue(state) {
     li.appendChild(info);
 
     const actions = el('div', 'queue-actions');
+
+    const moveUp = el('button', 'btn small ghost icon', '↑');
+    moveUp.type = 'button';
+    moveUp.title = 'Move up';
+    moveUp.setAttribute('aria-label', `Move ${track.title} up`);
+    moveUp.disabled = index === 0;
+    moveUp.addEventListener('click', () => {
+      void moveTrack(index, index - 1);
+    });
+    actions.appendChild(moveUp);
+
+    const moveDown = el('button', 'btn small ghost icon', '↓');
+    moveDown.type = 'button';
+    moveDown.title = 'Move down';
+    moveDown.setAttribute('aria-label', `Move ${track.title} down`);
+    moveDown.disabled = index === state.queue.length - 1;
+    moveDown.addEventListener('click', () => {
+      void moveTrack(index, index + 1);
+    });
+    actions.appendChild(moveDown);
+
     const remove = el('button', 'btn small danger', 'Remove');
     remove.type = 'button';
     remove.addEventListener('click', () => {
@@ -237,10 +415,15 @@ function handleState(state) {
 }
 
 async function refreshState() {
+  if (authRequired) return false;
   try {
     handleState(await api('/api/state'));
+    return true;
   } catch (error) {
-    showHint(error.message);
+    if (error.code !== 'UNAUTHORIZED' && error.code !== 'NETWORK') {
+      showHint(error.message);
+    }
+    return false;
   }
 }
 
@@ -261,6 +444,19 @@ async function removeTrack(index) {
   try {
     showHint('');
     const state = await api(`/api/queue/${index}`, { method: 'DELETE' });
+    handleState(state);
+  } catch (error) {
+    showHint(error.message);
+  }
+}
+
+async function moveTrack(from, to) {
+  try {
+    showHint('');
+    const state = await api('/api/queue/move', {
+      method: 'POST',
+      body: JSON.stringify({ from, to }),
+    });
     handleState(state);
   } catch (error) {
     showHint(error.message);
@@ -291,60 +487,79 @@ async function addTrack(track, playNow) {
   }
 }
 
-function renderSearchResults(results) {
-  searchResults.replaceChildren();
+function buildResultItem(track) {
+  const item = el('div', 'result');
+  if (track.thumbnail) {
+    const img = el('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = track.thumbnail;
+    item.appendChild(img);
+  } else {
+    const placeholder = el('div', 'art-placeholder', '♪');
+    placeholder.style.width = '44px';
+    placeholder.style.height = '44px';
+    placeholder.style.fontSize = '1.2rem';
+    item.appendChild(placeholder);
+  }
+
+  const info = el('div', 'result-info');
+  info.appendChild(el('div', 'result-title', track.title));
+  const subText = [
+    trackMetaText(track),
+    formatDuration(track.duration),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  info.appendChild(el('div', 'result-sub', subText));
+  item.appendChild(info);
+
+  const actions = el('div', 'result-actions');
+
+  const addBtn = el('button', 'btn small secondary', 'Add');
+  addBtn.type = 'button';
+  addBtn.addEventListener('click', () => {
+    void addTrack(track, false);
+  });
+  actions.appendChild(addBtn);
+
+  const playBtn = el('button', 'btn small primary', 'Play');
+  playBtn.type = 'button';
+  playBtn.addEventListener('click', () => {
+    void addTrack(track, true);
+  });
+  actions.appendChild(playBtn);
+
+  item.appendChild(actions);
+  return item;
+}
+
+function renderSearchResults(results, append = false) {
+  if (!append) searchResults.replaceChildren();
 
   if (!results || results.length === 0) {
-    searchResults.appendChild(el('p', 'empty', 'No results found.'));
+    if (!append) {
+      searchResults.appendChild(el('p', 'empty', 'No results found.'));
+    }
     return;
   }
 
+  searchResultCount += results.length;
+  const fragment = document.createDocumentFragment();
   for (const track of results) {
-    const item = el('div', 'result');
-    if (track.thumbnail) {
-      const img = el('img');
-      img.loading = 'lazy';
-      img.alt = '';
-      img.src = track.thumbnail;
-      item.appendChild(img);
-    } else {
-      const placeholder = el('div', 'art-placeholder', '♪');
-      placeholder.style.width = '44px';
-      placeholder.style.height = '44px';
-      placeholder.style.fontSize = '1.2rem';
-      item.appendChild(placeholder);
-    }
-
-    const info = el('div', 'result-info');
-    info.appendChild(el('div', 'result-title', track.title));
-    const subText = [
-      trackMetaText(track),
-      formatDuration(track.duration),
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    info.appendChild(el('div', 'result-sub', subText));
-    item.appendChild(info);
-
-    const actions = el('div', 'result-actions');
-
-    const addBtn = el('button', 'btn small secondary', 'Add');
-    addBtn.type = 'button';
-    addBtn.addEventListener('click', () => {
-      void addTrack(track, false);
-    });
-    actions.appendChild(addBtn);
-
-    const playBtn = el('button', 'btn small primary', 'Play');
-    playBtn.type = 'button';
-    playBtn.addEventListener('click', () => {
-      void addTrack(track, true);
-    });
-    actions.appendChild(playBtn);
-
-    item.appendChild(actions);
-    searchResults.appendChild(item);
+    fragment.appendChild(buildResultItem(track));
   }
+  searchResults.appendChild(fragment);
+  searchStatus.textContent = `${searchResultCount} result${
+    searchResultCount === 1 ? '' : 's'
+  }`;
+}
+
+function setSearchBusy(busy) {
+  searchLoading = busy;
+  const submitBtn = searchForm.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = busy;
+  btnLoadMore.disabled = busy;
 }
 
 async function doSearch(event) {
@@ -352,13 +567,61 @@ async function doSearch(event) {
   const query = searchInput.value.trim();
   if (!query) return;
 
+  const requestId = ++searchRequestId;
+  searchQuery = query;
+  searchContinuation = null;
+  searchResultCount = 0;
   searchResults.replaceChildren(el('p', 'empty', 'Searching…'));
+  searchStatus.textContent = 'Searching…';
+  btnLoadMore.hidden = true;
+  setSearchBusy(true);
   try {
     showHint('');
     const data = await api(`/api/search?q=${encodeURIComponent(query)}`);
-    renderSearchResults(data.results || []);
+    if (requestId !== searchRequestId) return;
+    searchContinuation = data.continuation || null;
+    renderSearchResults(data.results || [], false);
+    if (!data.results || data.results.length === 0) {
+      searchStatus.textContent = 'No results found.';
+    }
+    btnLoadMore.hidden = !searchContinuation;
   } catch (error) {
+    if (requestId !== searchRequestId) return;
     searchResults.replaceChildren(el('p', 'empty', error.message));
+    searchStatus.textContent = '';
+  } finally {
+    if (requestId === searchRequestId) {
+      setSearchBusy(false);
+    }
+  }
+}
+
+async function loadMoreSearch() {
+  if (!searchContinuation || searchLoading) return;
+  const continuation = searchContinuation;
+  const requestId = searchRequestId;
+  const query = searchQuery;
+  btnLoadMore.textContent = 'Loading…';
+  setSearchBusy(true);
+  try {
+    showHint('');
+    const data = await api(
+      `/api/search?q=${encodeURIComponent(query)}&continuation=${encodeURIComponent(continuation)}`,
+    );
+    if (requestId !== searchRequestId) return;
+    searchContinuation = data.continuation || null;
+    renderSearchResults(data.results || [], true);
+    if (!data.results || data.results.length === 0) {
+      searchStatus.textContent = 'No more results.';
+    }
+    btnLoadMore.hidden = !searchContinuation;
+  } catch (error) {
+    showHint(error.message);
+  } finally {
+    btnLoadMore.textContent = 'Load more';
+    if (requestId === searchRequestId) {
+      setSearchBusy(false);
+    }
   }
 }
 
@@ -392,23 +655,67 @@ async function refreshHealth() {
     } else {
       healthEl.className = 'health';
     }
-    if (yt.state === 'error' && yt.message) {
+    if ((yt.state === 'error' || yt.state === 'ready') && yt.message) {
       healthEl.title = yt.message;
+    } else if (yt.poTokenError) {
+      healthEl.title = yt.poTokenError;
+    } else {
+      healthEl.title = '';
     }
   } catch (error) {
     healthEl.textContent = error.message || 'Server unreachable';
     healthEl.className = 'health error';
     healthEl.title =
-      error.message === 'Missing or invalid token'
-        ? 'Open this page with ?token=YOUR_TOKEN'
+      error.status === 401 || error.code === 'UNAUTHORIZED'
+        ? 'Enter the server AUTH_TOKEN or open this page with ?token=YOUR_TOKEN'
         : error.message;
+    if (error.message !== 'Missing or invalid token') {
+      showHint(error.message);
+    }
   }
 }
 
+function stopEvents() {
+  if (eventSource) {
+    try {
+      eventSource.close();
+    } catch {
+      // ignore
+    }
+    eventSource = null;
+  }
+  sseConnected = false;
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+  }
+}
+
+function scheduleEventReconnect() {
+  if (sseRetryTimer || authRequired) return;
+  const delay = sseRetryDelay;
+  sseRetryDelay = Math.min(sseRetryDelay * 2, 15_000);
+  sseRetryTimer = setTimeout(() => {
+    sseRetryTimer = null;
+    connectEvents();
+  }, delay);
+}
+
 function connectEvents() {
+  if (authRequired) return;
+  if (!window.EventSource) {
+    sseConnected = false;
+    return;
+  }
+  if (eventSource) return;
+
   const source = new EventSource(withToken('/api/events'));
+  eventSource = source;
 
   source.addEventListener('state', (event) => {
+    if (eventSource !== source) return;
+    sseConnected = true;
+    lastSseEventAt = Date.now();
     try {
       handleState(JSON.parse(event.data));
     } catch {
@@ -416,13 +723,38 @@ function connectEvents() {
     }
   });
   source.onopen = () => {
-    healthEl.className = 'health ok';
+    if (eventSource !== source) return;
+    sseConnected = true;
+    lastSseEventAt = Date.now();
+    sseRetryDelay = 1000;
+    setOffline(false);
   };
   source.onerror = () => {
-    // EventSource reconnects automatically; polling fallback keeps state warm.
+    if (eventSource !== source) return;
+    sseConnected = false;
+    try {
+      source.close();
+    } catch {
+      // ignore
+    }
+    eventSource = null;
+    // Probe health so a revoked token or offline server is shown clearly.
+    void refreshHealth();
+    scheduleEventReconnect();
   };
+}
 
-  return source;
+function initPolling() {
+  setInterval(() => {
+    if (document.hidden) return;
+    if (!window.EventSource) {
+      void refreshState();
+      return;
+    }
+    if (!sseConnected || Date.now() - lastSseEventAt > 30_000) {
+      void refreshState();
+    }
+  }, 10_000);
 }
 
 btnToggle.addEventListener('click', async () => {
@@ -464,6 +796,80 @@ btnClear.addEventListener('click', async () => {
 });
 
 searchForm.addEventListener('submit', doSearch);
+btnLoadMore.addEventListener('click', () => {
+  void loadMoreSearch();
+});
+
+tokenForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const value = tokenInput.value.trim();
+  if (!value) {
+    bannerMessage.textContent = 'Enter the server AUTH_TOKEN.';
+    tokenInput.focus();
+    return;
+  }
+  localStorage.setItem('pear-audio-token', value);
+  token = value;
+  window.location.reload();
+});
+
+seekBar.addEventListener('input', () => {
+  isSeeking = true;
+  const duration = audio.duration;
+  if (Number.isFinite(duration) && duration > 0) {
+    const target = (Number(seekBar.value) / 1000) * duration;
+    currentTimeEl.textContent = formatTime(target);
+  }
+});
+
+seekBar.addEventListener('change', () => {
+  const duration = audio.duration;
+  if (Number.isFinite(duration) && duration > 0) {
+    const target = (Number(seekBar.value) / 1000) * duration;
+    try {
+      audio.currentTime = target;
+    } catch {
+      // ignore seek failures on unloaded streams
+    }
+  }
+  isSeeking = false;
+  updateSeekUi();
+});
+
+seekBar.addEventListener('blur', () => {
+  if (isSeeking) {
+    isSeeking = false;
+    updateSeekUi();
+  }
+});
+
+audio.addEventListener('loadstart', () => {
+  if (!audio.src) return;
+  setPlayerStatus('Loading…', 'loading');
+});
+
+audio.addEventListener('waiting', () => {
+  if (audio.src) setPlayerStatus('Buffering…', 'loading');
+});
+
+audio.addEventListener('stalled', () => {
+  if (audio.src) setPlayerStatus('Buffering…', 'loading');
+});
+
+audio.addEventListener('canplay', () => {
+  updateSeekUi();
+  if (!audio.paused) setPlayerStatus('Playing', 'playing');
+  else if (appState.isPlaying) setPlayerStatus('Ready', 'ready');
+});
+
+audio.addEventListener('playing', () => {
+  updateSeekUi();
+  setPlayerStatus('Playing', 'playing');
+});
+
+audio.addEventListener('durationchange', updateSeekUi);
+audio.addEventListener('loadedmetadata', updateSeekUi);
+audio.addEventListener('timeupdate', updateSeekUi);
 
 audio.addEventListener('play', () => {
   if (suppressAudioEvents) return;
@@ -475,6 +881,10 @@ audio.addEventListener('play', () => {
 });
 
 audio.addEventListener('pause', () => {
+  if (audio.ended) return;
+  if (appState.currentTrack && audio.src) {
+    setPlayerStatus('Paused', 'paused');
+  }
   if (suppressAudioEvents) return;
   if (appState.isPlaying) {
     void api('/api/player/pause', { method: 'POST' })
@@ -484,6 +894,7 @@ audio.addEventListener('pause', () => {
 });
 
 audio.addEventListener('ended', () => {
+  setPlayerStatus('Ended', 'idle');
   void api('/api/player/ended', { method: 'POST' })
     .then(handleState)
     .catch((error) => showHint(error.message));
@@ -492,14 +903,32 @@ audio.addEventListener('ended', () => {
 audio.addEventListener('error', () => {
   if (!audio.src) return;
   const code = audio.error ? ` (code ${audio.error.code})` : '';
-  showHint(`Audio playback failed${code}. Check server logs/health.`);
+  setPlayerStatus('Playback error', 'error');
+  showHint(
+    `Audio playback failed${code}. Check server logs/health. If AUTH_TOKEN is set, reopen this page with a valid token.`,
+  );
+  void refreshHealth();
 });
 
-refreshHealth();
-setInterval(refreshHealth, 15_000);
-void refreshState();
-connectEvents();
+window.addEventListener('online', () => {
+  void refreshHealth();
+  void refreshState();
+  ensureEvents();
+});
+window.addEventListener('offline', () => {
+  setOffline(true);
+});
+
+async function init() {
+  await refreshHealth();
+  if (!authRequired) {
+    void refreshState();
+    connectEvents();
+  }
+  initPolling();
+}
+
+void init();
 setInterval(() => {
-  // Poll as a gentle fallback in case SSE is interrupted by a proxy.
-  if (!window.EventSource) void refreshState();
-}, 10_000);
+  void refreshHealth();
+}, 15_000);

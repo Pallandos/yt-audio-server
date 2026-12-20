@@ -11,7 +11,8 @@
     "start:prod": "node dist/src/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "probe": "tsx scripts/probe.ts",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "check": "npm run typecheck && npm test && npm run build"
   },
   "engines": {
     "node": ">=22"

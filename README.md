@@ -1,23 +1,23 @@
-# Pear Audio Server (POC)
+# Pear Audio Server
 
-A standalone, audio-only YouTube Music streaming server. This is the proof of
-concept for a **server-first architecture**: instead of running the Electron
-desktop app on a machine and capturing its audio output, a plain Node.js
-service resolves YouTube Music metadata and streams only audio bytes to a
-browser (or any HTTP client) on another device.
+A standalone, audio-only YouTube Music streaming server. Instead of running
+the Electron desktop app on a machine and capturing its audio output, a plain
+Node.js service resolves YouTube Music metadata and streams only audio bytes to
+a browser (or any HTTP client) on another device.
 
 The rest of the Pear Desktop repository is not required to run this package,
 and this package does not import Electron or the desktop app's plugin system.
 
 ## Goal
 
-- Run headlessly on a home server, VPS, or Raspberry Pi.
-- Search YouTube Music, manage a server-owned queue, and play tracks on a
-  phone/laptop browser with no video sent to the client.
-- Keep the POC small and modular so we can iterate on streaming, auth, queue
-  persistence, and a better client UI.
+- Run headlessly on a home server, VPS, or Raspberry Pi, including in Docker.
+- Search YouTube Music, manage a durable server-owned queue, and play tracks on
+  a phone/laptop browser with no video sent to the client.
+- Keep the server small and modular: validated config/API, structured logs,
+  resilient streaming with byte ranges and transcode caching, and a usable
+  vanilla web client.
 
-### Non-goals for this POC
+### Non-goals for this package
 
 - Multi-user accounts, libraries, or playlists.
 - Multi-device synchronized playback (multiple clients share queue state, but
@@ -33,80 +33,114 @@ Browser / HTTP client                     audio-server (Node.js)
 ─────────────────────                     ─────────────────────
  GET / (web UI)          ───────────▶   Hono HTTP server (src/http)
  GET /api/search         ───────────▶   youtube/search.ts
- POST /api/queue         ───────────▶   player/session.ts ──▶ data/state.json
+ POST /api/queue         ───────────▶   player/session.ts ──▶ SQLite (data/state.sqlite)
  POST /api/player/*      ───────────▶   player/session.ts
  GET /api/events (SSE)   ◀───────────   session change events
- GET /api/stream/:id     ◀──────────▶   youtube/stream.ts
+ GET/HEAD /api/stream/:id ◀──────────▶  youtube/stream.ts
    Range requests                        ├─ youtubei.js getInfo + decipher URL
    audio-only bytes                      ├─ proxy audio-only stream (AAC/Opus)
-                                         └─ ffmpeg fallback + disk cache
+                                         ├─ progressive ffmpeg fallback + cache
+                                         └─ bounded cache eviction (data/cache)
 ```
 
 ### Request flow
 
 1. **YouTube client** (`src/youtube/client.ts`) creates a `youtubei.js`
-   `Innertube` session, optionally using cookies from env/file. On startup it
-   generates a BotGuard Web PoToken minter. A session token is bound to
-   `visitorData` for InnerTube requests; a separate playback token is minted
-   bound to each `videoId` before a stream URL is deciphered and cached for
-   15 minutes. This per-video binding is required by googlevideo for full-track
-   Range requests.
+   `Innertube` session, optionally using cookies from env/file (raw header or
+   Netscape `cookies.txt`, skipping expired entries and handling
+   `#HttpOnly_`). Initialization retries with configurable backoff and reports
+   state through `/api/health`. On startup it generates a BotGuard Web PoToken
+   minter (`src/youtube/po-token.ts`). The happy-dom window used by BotGuard is
+   installed around the minter lifecycle, managed across refreshes, and
+   restored on shutdown/failure. A session token is bound to `visitorData` for
+   InnerTube requests; a separate playback token is minted bound to each
+   `videoId`, cached for 15 minutes with a 500-entry cap, deduplicated while
+   minting in flight, and refreshed once if minting fails. Per-request player
+   tokens are applied to a scoped clone so overlapping stream resolutions never
+   mutate a shared `yt.session.player`.
 2. **Search** (`src/youtube/search.ts`) calls `yt.music.search(query, { type:
-   'song' })` and normalizes results into track metadata. If a client queues
-   only a `videoId`, `getTrackInfo` fills in metadata from `yt.music.getInfo`.
+   'song' })` with a videos fallback and normalizes results into track
+   metadata. `searchTracksPage` also stores opaque continuation handles for
+   "Load more" pagination. If a client queues only a `videoId`, `getTrackInfo`
+   fills in metadata from `yt.music.getInfo`.
 3. **Queue/session** (`src/player/session.ts`) is a single server-owned session
-   with `queue`, `currentIndex`, and `isPlaying`. Mutations are persisted to
-   `data/state.json` and broadcast to connected SSE clients. On restart the
-   queue is restored, paused.
+   with `queue`, `currentIndex`, and `isPlaying`. Mutations are persisted
+   atomically in SQLite (`data/state.sqlite`, schema version stored in `meta`)
+   and broadcast to connected SSE clients. Legacy `data/state.json` snapshots
+   are migrated once. On restart the queue is restored, paused. Corrupt
+   databases are quarantined (`*.corrupt-*`) and recreated, and SQLite WAL is
+   enabled for durability.
 4. **Audio streaming** (`src/youtube/stream.ts`) resolves the best browser
-   friendly audio-only format (AAC/MP4 preferred by default, then Opus/WebM).
-   It proxies bytes from googlevideo to the client, translating client Range
-   requests into bounded upstream Range requests (googlevideo rejects
-   open-ended/oversized ranges with 403). If YouTube only returns combined
-   video+audio formats, the stream is downloaded through `ffmpeg`, extracted
-   to MP3, cached under `data/cache/`, and served with Range support. Only
+   friendly audio-only format (AAC/MP4 preferred by default, then Opus/WebM)
+   and proxies bytes from googlevideo to the client, translating client Range
+   requests (closed, open-ended, suffix) into bounded upstream Range requests
+   (googlevideo rejects open-ended/oversized ranges with 403). `GET` and `HEAD`
+   are supported, 416 responses include `Content-Range`, unknown lengths are
+   probed from `Content-Range`, client aborts propagate to the upstream fetch,
+   and upstream header timeouts are bounded. Resolved URL lookups are
+   deduplicated, expire on `STREAM_CACHE_TTL_MS`, and refresh once on
+   `401/403/404/410`. If YouTube only returns combined video+audio formats, the
+   stream is transcoded to MP3 progressively through ffmpeg (`pipe:0` ->
+   `pipe:1`) so first byte is fast while the output is written to the cache;
+   if progressive mode is unsupported, the server falls back to downloading
+   and transcoding the file. Cached files are evicted by size/age limits. Only
    audio bytes ever reach the client.
 5. **Web UI** (`src/web/`) is a small vanilla HTML/JS/CSS player served by the
-   same process. It uses the REST API for search/queue/control and SSE for
-   state updates. The browser `<audio>` element drives playback and reports
-   play/pause/ended back to the server.
+   same process. It uses the REST API for search/queue/control, SSE for state
+   updates with polling fallback and reconnect backoff when the connection
+   breaks, and auth/offline guidance, seek/loading/error states, queue
+   reordering, search pagination, and a responsive mobile layout. The browser
+   `<audio>` element drives playback and reports play/pause/ended back to the
+   server.
 
 ### Directory layout
 
 ```text
 audio-server/
-  scripts/probe.ts          live YouTube search/format/Range diagnostic
+  Dockerfile, compose.yaml, .dockerignore
+  scripts/
+    probe.ts                live YouTube search/format/Range/stream diagnostic
+    healthcheck.mjs         container healthcheck for /api/health
+    copy-web.mjs            copies src/web into dist/src/web (matches resolveWebDir)
   src/
-    index.ts                entry point, wiring, shutdown
-    config.ts               env parsing + cookie loading (header or cookies.txt)
+    index.ts                entry point, startup checks, wiring, graceful shutdown
+    config.ts               zod env parsing + cookie loading/validation
+    validation.ts           shared zod schemas (tracks, request bodies, params)
     errors.ts               AppError with HTTP status/code
     context.ts              shared AppContext type
+    lifecycle.ts            shutdown disposers (SSE clients, jobs)
     player/
       types.ts              Track / PlayerState types
-      session.ts            queue state, JSON persistence, change events
+      session.ts            queue state, SQLite persistence + migration, events
     youtube/
-      client.ts             Innertube runtime, YouTubeService, per-video tokens
-      po-token.ts           BotGuard po-token minter + youtubei.js eval shim
-      search.ts             search, track normalization, track info
+      client.ts             Innertube runtime, init retry/status, per-video tokens
+      po-token.ts           BotGuard minter + managed happy-dom globals + shim
+      errors.ts             playability/upstream failure classification
+      search.ts             search, pagination, normalization, track info
       formats.ts            pure audio format selection logic
-      stream.ts             resolve/proxy/ffmpeg fallback, Range, caching
+      stream.ts             resolve/proxy/progressive transcode, Range/cache
     http/
-      server.ts             Hono app, static web files, serve()
-      routes.ts             REST + SSE + stream endpoints
+      server.ts             Hono app, request logging, static web files, serve()
+      routes.ts             REST + SSE + stream endpoints (GET/HEAD)
       auth.ts               optional bearer/query token check
-      range.ts              pure single-Range parser
+      range.ts              pure single-Range parser/syntax checks
       response.ts           JSON response helper
     web/                    index.html, app.js, style.css
-    util/ffmpeg.ts          ffmpeg availability check
-  tests/                    node:test unit tests (queue, auth, ranges, formats)
+    util/
+      ffmpeg.ts             ffmpeg availability check
+      logger.ts             structured JSON logger + redaction
+      cache.ts              cache eviction planner/pruner
+  tests/                    node:test unit + local-upstream integration tests
 ```
 
 ## Requirements
 
-- Node.js **22+** (tested on Node 24).
+- Node.js **22+** (tested on Node 24; state storage uses the built-in
+  `node:sqlite` module).
 - `ffmpeg` on the server **only if** YouTube does not return an audio-only
   format for some track. The fallback encoder uses `libmp3lame`. On Debian/
-  Ubuntu, the standard `ffmpeg` package includes it.
+  Ubuntu, the standard `ffmpeg` package includes it; the Docker image includes
+  it.
 - Optional: YouTube cookies for reliable personalized/authenticated streams.
 - No Electron, display server, PulseAudio, or desktop environment required.
 
@@ -122,7 +156,8 @@ npm run dev        # or: npm start
 Open `http://localhost:26539` on the server, or `http://<server-ip>:26539`
 from another device on your network. If you set `AUTH_TOKEN`, open
 `http://<server-ip>:26539/?token=YOUR_TOKEN` so the web client can authenticate
-its API and stream requests.
+its API and stream requests. The token is stored in `localStorage` and removed
+from the address bar.
 
 For a production-style run after building:
 
@@ -131,26 +166,103 @@ npm run build
 npm run start:prod
 ```
 
+## Docker deployment
+
+```bash
+cp .env.example .env
+# Set AUTH_TOKEN (and optionally YT_COOKIE / YT_COOKIE_FILE) in .env
+docker compose up -d --build
+docker compose logs -f pear-audio
+```
+
+- The image installs `ffmpeg`, builds the TypeScript/web assets, and runs as a
+  non-root user (`pear`, UID 10001).
+- State and cache live in the named `pear-data` volume mounted at `/data`.
+- The compose file binds to `127.0.0.1:26539` by default. Set
+  `BIND_ADDR=0.0.0.0` only on a trusted LAN/VPN, or put a TLS reverse proxy in
+  front.
+- The container healthcheck calls `/api/health` (sending `Authorization` when
+  `AUTH_TOKEN` is set), so healthchecks work with auth enabled.
+- To use a cookie file inside the container, mount it read-only (for example
+  `./cookies.txt:/run/secrets/cookies.txt:ro`) and set
+  `YT_COOKIE_FILE=/run/secrets/cookies.txt` in `.env`.
+
+### Reverse proxy / TLS
+
+Put Caddy, nginx, or another TLS-terminating proxy in front of the server when
+it is reachable beyond localhost. Example Caddyfile:
+
+```caddy
+audio.example.com {
+  reverse_proxy 127.0.0.1:26539
+}
+```
+
+nginx needs disabled proxy buffering and long read timeouts for SSE and
+streaming:
+
+```nginx
+location / {
+  proxy_pass http://127.0.0.1:26539;
+  proxy_http_version 1.1;
+  proxy_set_header Host $host;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header X-Forwarded-Proto $scheme;
+  proxy_buffering off;
+  proxy_read_timeout 1h;
+}
+```
+
+Prefer `Authorization: Bearer` or proxy-level auth where possible; the query
+`?token=` fallback is accepted for `<audio>` and `EventSource`. Avoid logging
+query strings in public proxies if that matters to you.
+
+### Backup and data
+
+The data volume contains `state.sqlite` (plus WAL sidecar files) and
+`cache/*.mp3`. Back up the SQLite database with the server stopped or via
+SQLite's online backup, for example:
+
+```bash
+docker compose stop pear-audio
+docker run --rm -v pear-audio:/data -v "$PWD":/backup alpine \
+  tar czf /backup/pear-data-$(date +%F).tar.gz -C /data .
+docker compose start pear-audio
+```
+
+`cache/` is disposable: it can be deleted at any time and will be regenerated
+on demand by ffmpeg. Cache eviction keeps it under `CACHE_MAX_BYTES` and
+`CACHE_MAX_AGE_MS`.
+
 ## Configuration
 
-Copy `.env.example` to `.env` and adjust values. `.env` and `data/` are
-gitignored.
+Copy `.env.example` to `.env` and adjust values. `.env`, `data/`, and cookie
+files are sensitive and should not be committed.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | Bind address. Use `127.0.0.1` behind a reverse proxy or keep on a trusted LAN/VPN. |
 | `PORT` | `26539` | HTTP port. |
 | `AUTH_TOKEN` | empty | Optional shared token. When set, `/api/*` requires `Authorization: Bearer <token>` or `?token=<token>` (used by the web UI/SSE/`<audio>`). |
-| `DATA_DIR` | `./data` | Queue snapshot and transcoded cache directory. |
+| `DATA_DIR` | `./data` | Directory for `state.sqlite` and the transcoded cache. |
 | `YT_COOKIE` | empty | Raw YouTube cookie header string. |
 | `YT_COOKIE_FILE` | empty | Path to a cookie file: raw cookie-header text or Netscape `cookies.txt`. |
 | `YT_PO_TOKEN` | empty | Optional pre-generated PoToken fallback. Generated BotGuard minter is used by default. |
 | `YT_VISITOR_DATA` | empty | Optional visitor data override. |
 | `YT_DISABLE_PO_TOKEN` | `false` | Skip BotGuard token generation (streaming may be rejected). |
 | `PO_TOKEN_ATTEMPTS` | `8` | Max BotGuard challenge attempts (the minter callback is flaky). |
+| `YT_INIT_ATTEMPTS` | `3` | YouTube client initialization attempts. |
+| `YT_INIT_BACKOFF_MS` | `1000` | Base backoff between initialization attempts. |
 | `AUDIO_PREFERENCE` | `aac` | `aac` (MP4), `opus` (WebM), or `best`; falls back to the other audio-only format. |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg executable for the no-audio-only-format fallback. |
 | `STREAM_CACHE_TTL_MS` | `120000` | How long resolved (expiring) stream URLs are reused. |
+| `UPSTREAM_TIMEOUT_MS` | `30000` | Timeout waiting for upstream audio response headers. |
+| `CACHE_MAX_BYTES` | `536870912` | Max size of `data/cache`; oldest MP3s are evicted first (512 MiB). |
+| `CACHE_MAX_AGE_MS` | `604800000` | Max age of cached MP3s (7 days); `0` disables age eviction. |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, or `silent`. Logs are structured JSON on stderr with tokens/cookies/query secrets redacted. |
+
+Out-of-range or malformed numeric/boolean env values safely fall back to their
+defaults.
 
 ### Cookies
 
@@ -159,31 +271,34 @@ and help with account-restricted tracks. To get a header value, open
 `music.youtube.com` while logged in, open browser devtools → Network → any
 request to `music.youtube.com`, and copy the `Cookie` request header into
 `YT_COOKIE` (single line, no `Cookie:` prefix). Alternatively save a Netscape
-`cookies.txt` export to a file and set `YT_COOKIE_FILE`. Treat cookies as
-passwords: never commit them, and restrict file permissions on the server.
+`cookies.txt` export to a file and set `YT_COOKIE_FILE`. Expired Netscape
+cookies are skipped automatically. Treat cookies as passwords: never commit
+them, and restrict file permissions on the server (`chmod 600`). If YouTube
+reports a bot check or authentication failure, refresh the cookies.
 
 ## API
 
 All API responses are JSON except the stream and SSE endpoint. When
 `AUTH_TOKEN` is set, pass `Authorization: Bearer <token>` or `?token=<token>`.
+Errors use a stable envelope: `{ "error": { "code": "...", "message": "..." } }`.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/health` | Server status, YouTube init state, cookie/PoToken flags, ffmpeg availability, current track. |
-| `GET` | `/api/state` | Full player state: queue, current index/track, `isPlaying`. |
+| `GET` | `/api/health` | Server status, version, uptime, readiness checks, YouTube init state, cookie/PoToken flags, ffmpeg availability, current track. |
+| `GET` | `/api/state` | Full player state: queue, current index/track, `isPlaying`, `updatedAt`. |
 | `GET` | `/api/queue` | Alias of state payload. |
-| `GET` | `/api/search?q=...` | Search YouTube Music songs; returns normalized tracks. |
-| `POST` | `/api/queue` | Add `{ "track": Track }` or `{ "videoId": "..." }`; optional `playNext: true`. |
+| `GET` | `/api/search?q=...` | Search YouTube Music songs; returns `{ results, continuation }`. Optional `limit` (1–50) and `continuation` for pagination. |
+| `POST` | `/api/queue` | Add `{ "track": Track }` or `{ "videoId": "..." }`; optional `playNext: true` inserts after the current track. |
 | `DELETE` | `/api/queue/:index` | Remove a queue entry. |
-| `POST` | `/api/queue/move` | Move `{ "from": n, "to": m }`. |
+| `POST` | `/api/queue/move` | Move `{ "from": n, "to": m }`; keeps the current track selected. |
 | `POST` | `/api/queue/clear` | Clear the queue. |
 | `POST` | `/api/player/play` | Set playing; optional JSON body `{ "index": n }` selects a track and plays it. |
 | `POST` | `/api/player/pause` | Pause. |
-| `POST` | `/api/player/next` | Advance to the next track and play. |
+| `POST` | `/api/player/next` | Advance to the next track and play (stops at the end). |
 | `POST` | `/api/player/previous` | Go to the previous track and play. |
 | `POST` | `/api/player/ended` | Called by the client when a track ends; advances the queue (stops at the end). |
-| `GET` | `/api/events` | Server-Sent Events stream; sends `state` events on every change. |
-| `GET` | `/api/stream/:videoId` | Audio-only stream; supports a single `Range: bytes=...` request. |
+| `GET` | `/api/events` | Server-Sent Events stream; sends `state` events on every change and periodic pings. |
+| `GET`/`HEAD` | `/api/stream/:videoId` | Audio-only stream; supports a single `Range: bytes=...` request (closed, open-ended, suffix). |
 
 Example:
 
@@ -203,14 +318,17 @@ curl -H "Authorization: Bearer $AUTH_TOKEN" \
 ```
 
 The stream endpoint returns `206 Partial Content` with `Content-Range` for
-range requests, and `200` with the full length when no `Range` is supplied.
-Seeking is handled by the browser's built-in range requests on the proxied or
-cached audio file.
+satisfiable range requests, `200` with the full length when no `Range` is
+supplied, and `416` with `Content-Range: bytes */<size>` for malformed or
+unsatisfiable ranges. `HEAD` returns the same headers without a body. Seeking
+is handled by the browser's built-in range requests on the proxied or cached
+audio file.
 
 ## Diagnostics and tests
 
-Run the live probe to verify YouTube access, PoToken generation, format
-selection, and a 1 KB upstream Range request:
+Run the live probe to verify YouTube access, cookies, PoToken generation,
+playback token minting, format selection, a 1 KB upstream Range request, and
+the server's own HEAD/partial stream proxy:
 
 ```bash
 npm run probe
@@ -218,27 +336,39 @@ npm run probe
 npm run probe -- "artist song" dQw4w9WgXcQ
 ```
 
-Run unit tests and type checking:
+Run type checking, network-free tests, and a build check:
 
 ```bash
-npm test
 npm run typecheck
+npm test
+npm run build
+# or all three:
+npm run check
 ```
 
-The tests cover queue operations/persistence, token auth middleware, HTTP
-basics without YouTube, byte-range parsing, and audio format selection. They do
-not require network access.
+The test suite covers config/env parsing, cookie parsing, log redaction, track
+and request validation, auth middleware, queue/SQLite persistence and legacy
+migration/corrupt recovery, search normalization/pagination, playability and
+decipher failure modes, auth/range/format utilities, cache eviction, and
+integration tests against a local fake upstream HTTP server for proxy Range,
+HEAD/416, unknown lengths, refresh-on-403, abort propagation, timeouts,
+progressive transcode and fallback. They do not require network access.
 
 ## Security notes
 
-- This POC defaults to binding `0.0.0.0` and has no TLS. Use it only on a
-  trusted LAN or VPN (for example Tailscale/WireGuard), or put a reverse proxy
-  with HTTPS and authentication in front of it.
+- This server defaults to binding `0.0.0.0` and has no built-in TLS. Use it
+  only on a trusted LAN or VPN (for example Tailscale/WireGuard), or put a
+  reverse proxy with HTTPS and authentication in front of it.
 - Set `AUTH_TOKEN` whenever the server is reachable by others. The token is
   accepted in the query string for `<audio>` and `EventSource`; avoid logging
-  URLs in a public reverse proxy if that matters to you.
-- Cookie files and `data/` are sensitive; the state file contains queue
-  metadata, and cache files contain downloaded audio.
+  URLs in a public reverse proxy if that matters to you. Prefer the
+  `Authorization` header where possible and keep proxies from caching API/SSE
+  responses.
+- Cookie files and `data/` are sensitive; the SQLite database contains queue
+  metadata and cache files contain downloaded audio. Restrict file permissions
+  and back up only to trusted locations.
+- Logs are structured JSON and redact cookie/token/query-secret fields; do not
+  enable debug logging of an untrusted reverse proxy that records full URLs.
 - Use this for personal listening on top of normal YouTube Music access. Do
   not expose it as a public rebroadcast service.
 
@@ -249,19 +379,18 @@ not require network access.
   synced multi-client playback would require server clock/leader logic and
   WebSocket command fan-out.
 - **PoToken generation is best-effort.** BotGuard challenges can fail or
-  change; retries and a static env token fallback are included, but YouTube
-  may still reject requests from some IPs/regions. Cookies and a fresh token
-  improve reliability.
-- **No database.** Queue persistence is a single JSON file; search history,
-  playlists, and accounts are future work.
-- **ffmpeg fallback completes before first byte.** If a track has no
-  audio-only format, the full track is downloaded/extracted to MP3 before
-  serving. A progressive transcode/HLS path would reduce latency.
-- **No stream URL long-term caching.** Resolved googlevideo URLs expire and
-  are refreshed on demand; `403` responses trigger one refresh.
-- **Possible next steps:** per-user queues, synced clients over WebSocket,
-  library/playlist import, HLS/transcode quality controls, a richer web or
-  mobile UI, and optional integration with Pear Desktop's API-server
+  change; retries, minter refresh and a static env token fallback are included,
+  but YouTube may still reject requests from some IPs/regions. Cookies and a
+  fresh token improve reliability.
+- **Progressive transcode is stdin-based.** Combined MP4 inputs that require
+  random access may not work when piped to ffmpeg; those requests fall back to
+  downloading the whole track before extracting MP3, which delays first byte.
+  A full HLS/segment path would be the next improvement.
+- **Single-node state.** SQLite is durable and safe for concurrent requests in
+  one process; there is no multi-instance synchronization.
+- **Possible next steps:** per-user queues/auth, synced clients over WebSocket,
+  library/playlist import, HLS/transcode quality controls, optional metrics
+  endpoint, and optional integration with Pear Desktop's API-server
   conventions.
 
 ## Relation to Pear Desktop

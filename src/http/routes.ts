@@ -4,14 +4,25 @@ import { AppError, errorMessage } from '../errors.js';
 import type { AppContext } from '../context.js';
 import type { Track } from '../player/types.js';
 import { isValidVideoId } from '../player/session.js';
-import { getTrackInfo, searchTracks } from '../youtube/search.js';
+import { getTrackInfo, searchTracksPage } from '../youtube/search.js';
+import {
+  addQueueBodySchema,
+  formatZodError,
+  indexParamSchema,
+  jsonObjectSchema,
+  moveQueueBodySchema,
+  parseTrackInput,
+  playBodySchema,
+  searchQuerySchema,
+} from '../validation.js';
 
 import { isAuthorized } from './auth.js';
 import { jsonResponse } from './response.js';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const startedAt = Date.now();
+const SERVICE_VERSION = '0.1.0';
+
+type JsonObject = Record<string, unknown>;
 
 function statePayload(ctx: AppContext) {
   return {
@@ -20,55 +31,25 @@ function statePayload(ctx: AppContext) {
   };
 }
 
-async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
-  let body: unknown;
+async function readJsonValue(request: Request): Promise<unknown> {
+  const text = await request.text();
+  if (!text.trim()) {
+    throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
+  }
   try {
-    body = await request.json();
+    return JSON.parse(text);
   } catch {
     throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
   }
-  if (!isRecord(body)) {
+}
+
+async function readJsonObject(request: Request): Promise<JsonObject> {
+  const body = await readJsonValue(request);
+  const parsed = jsonObjectSchema.safeParse(body);
+  if (!parsed.success) {
     throw new AppError(400, 'Request body must be a JSON object', 'BAD_JSON');
   }
-  return body;
-}
-
-function parseIndex(raw: string, label: string): number {
-  const index = Number(raw);
-  if (!Number.isInteger(index) || index < 0) {
-    throw new AppError(400, `${label} must be a non-negative integer`, 'BAD_INDEX');
-  }
-  return index;
-}
-
-function parseTrack(value: unknown): Track | null {
-  if (!isRecord(value)) return null;
-  if (!isValidVideoId(value.videoId)) return null;
-  if (typeof value.title !== 'string' || !value.title.trim()) return null;
-
-  const rawArtists = Array.isArray(value.artists) ? value.artists : [];
-  const artists = rawArtists
-    .filter((artist): artist is string => typeof artist === 'string')
-    .map((artist) => artist.trim())
-    .filter(Boolean);
-
-  return {
-    videoId: value.videoId,
-    title: value.title.trim().slice(0, 500),
-    artists: artists.length > 0 ? artists.slice(0, 20) : ['Unknown artist'],
-    album:
-      typeof value.album === 'string' && value.album.trim()
-        ? value.album.trim().slice(0, 500)
-        : null,
-    duration:
-      typeof value.duration === 'number' && Number.isFinite(value.duration)
-        ? Math.max(0, Math.round(value.duration))
-        : 0,
-    thumbnail:
-      typeof value.thumbnail === 'string' && value.thumbnail.startsWith('http')
-        ? value.thumbnail
-        : null,
-  };
+  return parsed.data;
 }
 
 async function requireYt(ctx: AppContext) {
@@ -113,15 +94,27 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   });
 
   app.get('/api/health', async () => {
+    const youtube = ctx.youtube.status();
+    const ffmpeg = await ctx.ffmpegAvailable();
+    const ready = youtube.state === 'ready';
     return jsonResponse({
       ok: true,
       service: 'pear-audio-server',
-      version: '0.1.0',
+      version: SERVICE_VERSION,
       authEnabled: Boolean(ctx.config.authToken),
-      youtube: ctx.youtube.status(),
-      ffmpeg: await ctx.ffmpegAvailable(),
+      youtube,
+      ffmpeg,
       stream: { audioPreference: ctx.config.audioPreference },
       current: ctx.session.getCurrentTrack() ?? null,
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      readiness: {
+        ready,
+        checks: {
+          youtube: youtube.state === 'ready' ? 'ok' : 'degraded',
+          ffmpeg: ffmpeg ? 'ok' : 'optional-missing',
+          state: 'ok',
+        },
+      },
     });
   });
 
@@ -130,26 +123,49 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   app.get('/api/queue', (c) => jsonResponse(statePayload(ctx)));
 
   app.get('/api/search', async (c) => {
-    const query = c.req.query('q') ?? '';
+    const parsed = searchQuerySchema.safeParse({
+      q: c.req.query('q') ?? '',
+      continuation: c.req.query('continuation') || undefined,
+      limit: c.req.query('limit') || undefined,
+    });
+    if (!parsed.success) {
+      throw new AppError(400, formatZodError(parsed.error), 'BAD_QUERY');
+    }
     const yt = await requireYt(ctx);
-    const results = await searchTracks(yt, query);
-    return jsonResponse({ results });
+    const { results, continuation } = await searchTracksPage(yt, parsed.data.q, {
+      continuation: parsed.data.continuation,
+      limit: parsed.data.limit,
+    });
+    return jsonResponse({ results, ...(continuation ? { continuation } : {}) });
   });
 
   app.post('/api/queue', async (c) => {
-    const body = await readJsonBody(c.req.raw);
-    let track = parseTrack(body.track);
+    const rawBody = await readJsonObject(c.req.raw);
+    const parsed = addQueueBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AppError(400, formatZodError(parsed.error), 'BAD_TRACK');
+    }
+    const body = parsed.data;
 
-    if (!track) {
-      if (!isValidVideoId(body.videoId)) {
+    let track: Track | null = null;
+    if (body.track !== undefined) {
+      track = parseTrackInput(body.track);
+      if (!track) {
         throw new AppError(
           400,
           'Provide a valid track object or videoId',
           'BAD_TRACK',
         );
       }
+    } else if (isValidVideoId(body.videoId)) {
       const yt = await requireYt(ctx);
       track = await getTrackInfo(yt, body.videoId);
+    } else {
+      throw new AppError(
+        400,
+        'Provide a valid track object or videoId',
+        'BAD_TRACK',
+      );
     }
 
     ctx.session.addTrack(track, { playNext: body.playNext === true });
@@ -157,11 +173,13 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   });
 
   app.post('/api/queue/move', async (c) => {
-    const body = await readJsonBody(c.req.raw);
-    const from = Number(body.from);
-    const to = Number(body.to);
+    const rawBody = await readJsonObject(c.req.raw);
+    const parsed = moveQueueBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AppError(400, formatZodError(parsed.error), 'BAD_INDEX');
+    }
     try {
-      ctx.session.move(from, to);
+      ctx.session.move(parsed.data.from, parsed.data.to);
     } catch (error) {
       handleRangeError(error);
     }
@@ -174,9 +192,12 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   });
 
   app.delete('/api/queue/:index', (c) => {
-    const index = parseIndex(c.req.param('index'), 'index');
+    const parsed = indexParamSchema.safeParse(c.req.param('index'));
+    if (!parsed.success) {
+      throw new AppError(400, 'index must be a non-negative integer', 'BAD_INDEX');
+    }
     try {
-      ctx.session.removeAt(index);
+      ctx.session.removeAt(parsed.data);
     } catch (error) {
       handleRangeError(error);
     }
@@ -192,13 +213,17 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
       } catch {
         throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
       }
-      if (isRecord(body) && body.index !== undefined) {
-        const index = Number(body.index);
-        if (!Number.isInteger(index)) {
-          throw new AppError(400, 'index must be an integer', 'BAD_INDEX');
-        }
+      const objectBody = jsonObjectSchema.safeParse(body);
+      if (!objectBody.success) {
+        throw new AppError(400, 'Request body must be a JSON object', 'BAD_JSON');
+      }
+      const parsed = playBodySchema.safeParse(objectBody.data);
+      if (!parsed.success) {
+        throw new AppError(400, formatZodError(parsed.error), 'BAD_INDEX');
+      }
+      if (parsed.data.index !== undefined) {
         try {
-          ctx.session.select(index, true);
+          ctx.session.select(parsed.data.index, true);
         } catch (error) {
           handleRangeError(error);
         }
@@ -249,22 +274,35 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
 
         const send = (event: string, data: unknown) => {
           if (closed) return;
-          controller.enqueue(
-            encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
-          );
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          } catch {
+            close();
+          }
         };
 
         const onState = () => send('state', statePayload(ctx));
         ctx.session.on('change', onState);
         const heartbeat = setInterval(() => {
-          if (!closed) controller.enqueue(encoder.encode(': ping\n\n'));
+          if (!closed) {
+            try {
+              controller.enqueue(encoder.encode(': ping\n\n'));
+            } catch {
+              close();
+            }
+          }
         }, 15_000);
+        heartbeat.unref?.();
         const abort = () => close();
 
+        const unregisterShutdown = ctx.shutdown?.register(close);
         cleanup = () => {
           ctx.session.off('change', onState);
           clearInterval(heartbeat);
           c.req.raw.signal.removeEventListener('abort', abort);
+          unregisterShutdown?.();
         };
 
         c.req.raw.signal.addEventListener('abort', abort);
@@ -284,11 +322,14 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
     });
   });
 
-  app.get('/api/stream/:videoId', async (c) => {
+  app.on(['GET', 'HEAD'], '/api/stream/:videoId', async (c) => {
     const videoId = c.req.param('videoId');
     if (!isValidVideoId(videoId)) {
       throw new AppError(400, 'Invalid videoId', 'BAD_VIDEO_ID');
     }
-    return await ctx.stream.open(videoId, c.req.header('range'));
+    return await ctx.stream.open(videoId, c.req.header('range'), {
+      method: c.req.method === 'HEAD' ? 'HEAD' : 'GET',
+      signal: c.req.raw.signal,
+    });
   });
 }

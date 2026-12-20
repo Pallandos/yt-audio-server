@@ -2,14 +2,34 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Pear Audio Server</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
+    <div id="connectionBanner" class="banner" role="alert" hidden>
+      <div class="banner-inner">
+        <div class="banner-copy">
+          <strong id="bannerTitle">Connection problem</strong>
+          <p id="bannerMessage"></p>
+        </div>
+        <form id="tokenForm" class="token-form" hidden>
+          <label class="sr-only" for="tokenInput">Server token</label>
+          <input
+            id="tokenInput"
+            type="password"
+            placeholder="AUTH_TOKEN"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="submit" class="btn small primary">Save token</button>
+        </form>
+      </div>
+    </div>
+
     <header class="topbar">
       <div>
-        <h1>Pear Audio Server <span class="tag">POC</span></h1>
+        <h1>Pear Audio Server</h1>
         <p class="muted">
           Audio-only YouTube Music stream from your server to this device.
         </p>
@@ -32,6 +52,21 @@
           </div>
         </div>
         <audio id="audio" controls preload="metadata"></audio>
+        <div class="seek-row">
+          <span id="currentTime" class="time">0:00</span>
+          <input
+            id="seekBar"
+            class="seek-bar"
+            type="range"
+            min="0"
+            max="1000"
+            step="1"
+            value="0"
+            aria-label="Seek track"
+            disabled
+          />
+          <span id="durationTime" class="time">0:00</span>
+        </div>
         <div class="controls">
           <button id="btnPrev" type="button" class="btn secondary">Previous</button>
           <button id="btnToggle" type="button" class="btn primary">Play</button>
@@ -39,7 +74,10 @@
           <span class="flex-spacer"></span>
           <button id="btnClear" type="button" class="btn ghost">Clear queue</button>
         </div>
-        <p id="hint" class="hint" role="status"></p>
+        <div class="player-foot">
+          <span id="playerStatus" class="player-status" data-state="idle" aria-live="polite">Idle</span>
+          <p id="hint" class="hint" role="status"></p>
+        </div>
       </section>
 
       <section class="card search">
@@ -55,6 +93,12 @@
           <button type="submit" class="btn primary">Search</button>
         </form>
         <div id="searchResults" class="results"></div>
+        <div class="search-footer">
+          <span id="searchStatus" class="muted small" aria-live="polite"></span>
+          <button id="btnLoadMore" type="button" class="btn small secondary" hidden>
+            Load more
+          </button>
+        </div>
       </section>
 
       <section class="card queue">
