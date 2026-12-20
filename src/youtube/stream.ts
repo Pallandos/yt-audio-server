@@ -18,12 +18,14 @@ import { pipeline } from 'node:stream/promises';
 import type { Config } from '../config.js';
 import { AppError, errorMessage } from '../errors.js';
 import {
-  isValidRangeSyntax,
-  parseByteRange,
+  formatRangeHeader,
+  parseRangeHeader,
+  resolveRange,
   type ByteRange,
+  type RangeSpec,
 } from '../http/range.js';
-import { logger } from '../util/logger.js';
 import { pruneCacheDir } from '../util/cache.js';
+import { logger } from '../util/logger.js';
 
 import { scopedPlayer, type YouTubeService } from './client.js';
 import { mapYouTubeError, playabilityError } from './errors.js';
@@ -31,9 +33,6 @@ import { selectAudioFormat } from './formats.js';
 
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-
-const DEFAULT_CACHE_MAX_BYTES = 512 * 1024 * 1024;
-const DEFAULT_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface ResolvedAudio {
   videoId: string;
@@ -52,11 +51,27 @@ export interface StreamOpenOptions {
   signal?: AbortSignal;
 }
 
+interface StreamRequest {
+  videoId: string;
+  range?: RangeSpec;
+  method: 'GET' | 'HEAD';
+  signal?: AbortSignal;
+}
+
 interface ProgressiveJob {
   promise: Promise<string>;
   stream: PassThrough;
   firstByte: Promise<void>;
   abort: (error?: Error) => void;
+}
+
+interface StreamHeaderInput {
+  contentType: string;
+  requestedRange: boolean;
+  range: ByteRange | null;
+  totalSize?: number;
+  upstreamContentLength?: string | null;
+  upstreamContentRange?: string | null;
 }
 
 function parseContentRangeTotal(header: string | null): number | undefined {
@@ -65,6 +80,83 @@ function parseContentRangeTotal(header: string | null): number | undefined {
   if (!raw || raw === '*') return undefined;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function buildStreamHeaders(input: StreamHeaderInput): Headers {
+  const headers = new Headers({
+    'Content-Type': input.contentType,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  });
+
+  if (!input.requestedRange) {
+    const total =
+      input.totalSize ??
+      parseContentRangeTotal(input.upstreamContentRange ?? null);
+    if (total !== undefined) {
+      headers.set('Content-Length', String(total));
+    } else if (input.upstreamContentLength) {
+      headers.set('Content-Length', input.upstreamContentLength);
+    }
+    return headers;
+  }
+
+  let contentRange = input.upstreamContentRange || undefined;
+  if (!contentRange && input.range && input.totalSize !== undefined) {
+    contentRange = `bytes ${input.range.start}-${input.range.end}/${input.totalSize}`;
+  }
+  if (contentRange) headers.set('Content-Range', contentRange);
+
+  let contentLength = input.upstreamContentLength || undefined;
+  if (!contentLength && input.range) {
+    contentLength = String(input.range.end - input.range.start + 1);
+  } else if (!contentLength && input.totalSize !== undefined) {
+    contentLength = String(input.totalSize);
+  }
+  if (contentLength) headers.set('Content-Length', contentLength);
+  return headers;
+}
+
+function tempPathFor(filePath: string, extension: 'part' | 'input'): string {
+  const suffix = `${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  return `${filePath}.${suffix}.${extension}`;
+}
+
+function ffmpegArgs(input: string, output: string): string[] {
+  return [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-i',
+    input,
+    '-vn',
+    '-c:a',
+    'libmp3lame',
+    '-q:a',
+    '4',
+    '-f',
+    'mp3',
+    output,
+  ];
+}
+
+function ffmpegStartError(ffmpegPath: string, error: Error): AppError {
+  return new AppError(
+    502,
+    `ffmpeg could not start (${ffmpegPath}): ${error.message}`,
+    'TRANSCODE_FAILED',
+    { cause: error },
+  );
+}
+
+function ffmpegExitError(code: number | null, stderr: string): AppError {
+  return new AppError(
+    502,
+    `ffmpeg exited with code ${code}: ${stderr.trim().slice(0, 500)}`,
+    'TRANSCODE_FAILED',
+  );
 }
 
 export class StreamService {
@@ -84,8 +176,8 @@ export class StreamService {
 
   pruneCache() {
     return pruneCacheDir(this.#config.cacheDir, {
-      maxBytes: this.#config.cacheMaxBytes ?? DEFAULT_CACHE_MAX_BYTES,
-      maxAgeMs: this.#config.cacheMaxAgeMs ?? DEFAULT_CACHE_MAX_AGE_MS,
+      maxBytes: this.#config.cacheMaxBytes,
+      maxAgeMs: this.#config.cacheMaxAgeMs,
     });
   }
 
@@ -225,7 +317,7 @@ export class StreamService {
     options: { signal?: AbortSignal } = {},
   ): Promise<Response> {
     const controller = new AbortController();
-    const timeoutMs = this.#config.upstreamTimeoutMs ?? 30_000;
+    const timeoutMs = this.#config.upstreamTimeoutMs;
 
     const onShutdown = () =>
       controller.abort(new Error('Server is shutting down'));
@@ -266,7 +358,6 @@ export class StreamService {
         signal: controller.signal,
       });
     } catch (error) {
-      clearTimeout(timer);
       if (this.#shutdown.signal.aborted) {
         throw new AppError(
           503,
@@ -299,14 +390,14 @@ export class StreamService {
 
   async #fetchWithRefresh(
     videoId: string,
-    rangeHeader?: string,
+    range: RangeSpec | undefined,
     signal?: AbortSignal,
   ): Promise<{ resolved: ResolvedAudio; response: Response }> {
     let resolved = await this.resolve(videoId);
     resolved = await this.#ensureContentLength(videoId, resolved, signal);
     let response = await this.#fetchSource(
       resolved,
-      this.#upstreamRange(resolved, rangeHeader),
+      this.#upstreamRange(resolved, range),
       { signal },
     );
 
@@ -320,7 +411,7 @@ export class StreamService {
       );
       response = await this.#fetchSource(
         resolved,
-        this.#upstreamRange(resolved, rangeHeader),
+        this.#upstreamRange(resolved, range),
         { signal },
       );
     }
@@ -334,28 +425,28 @@ export class StreamService {
    */
   #upstreamRange(
     resolved: ResolvedAudio,
-    rangeHeader?: string,
+    range: RangeSpec | undefined,
   ): string | undefined {
     const size =
       resolved.contentLength && resolved.contentLength > 0
         ? resolved.contentLength
         : undefined;
 
-    if (!rangeHeader) {
+    if (!range) {
       return size ? `bytes=0-${size - 1}` : undefined;
     }
 
     if (size) {
       try {
-        const range = parseByteRange(rangeHeader, size);
-        if (range) return `bytes=${range.start}-${range.end}`;
+        const resolvedRange = resolveRange(range, size);
+        return `bytes=${resolvedRange.start}-${resolvedRange.end}`;
       } catch {
         // Let upstream answer 416 for unsatisfiable ranges.
-        return rangeHeader.trim();
+        return formatRangeHeader(range);
       }
     }
 
-    return rangeHeader.trim();
+    return formatRangeHeader(range);
   }
 
   async #ensureContentLength(
@@ -403,12 +494,13 @@ export class StreamService {
     rangeHeader?: string,
     options: StreamOpenOptions = {},
   ): Promise<Response> {
-    const method = options.method ?? 'GET';
-    const signal = options.signal;
-    const normalizedRange = rangeHeader?.trim();
-
-    if (normalizedRange !== undefined) {
-      if (!normalizedRange || !isValidRangeSyntax(normalizedRange)) {
+    let range: RangeSpec | undefined;
+    if (rangeHeader !== undefined) {
+      try {
+        const parsed = parseRangeHeader(rangeHeader);
+        if (!parsed) throw new RangeError('Invalid Range header');
+        range = parsed;
+      } catch {
         return new Response(null, {
           status: 416,
           headers: { 'Accept-Ranges': 'bytes' },
@@ -416,39 +508,30 @@ export class StreamService {
       }
     }
 
+    const request: StreamRequest = {
+      videoId,
+      range,
+      method: options.method ?? 'GET',
+      signal: options.signal,
+    };
     const resolved = await this.resolve(videoId);
 
     if (resolved.requiresTranscode) {
-      return await this.#openTranscode(
-        videoId,
-        resolved,
-        normalizedRange,
-        method,
-        signal,
-      );
+      return await this.#openTranscode(request);
     }
-
-    return await this.#openDirect(
-      videoId,
-      normalizedRange,
-      method,
-      signal,
-    );
+    return await this.#openDirect(request);
   }
 
-  async #openDirect(
-    videoId: string,
-    rangeHeader: string | undefined,
-    method: 'GET' | 'HEAD',
-    signal?: AbortSignal,
-  ): Promise<Response> {
+  async #openDirect(request: StreamRequest): Promise<Response> {
+    const { videoId, range, method, signal } = request;
+    const requestedRange = range !== undefined;
     let resolved = await this.resolve(videoId);
     resolved = await this.#ensureContentLength(videoId, resolved, signal);
 
-    let parsedRange: ByteRange | null = null;
-    if (rangeHeader !== undefined && resolved.contentLength) {
+    let byteRange: ByteRange | null = null;
+    if (range && resolved.contentLength) {
       try {
-        parsedRange = parseByteRange(rangeHeader, resolved.contentLength);
+        byteRange = resolveRange(range, resolved.contentLength);
       } catch {
         return new Response(null, {
           status: 416,
@@ -461,12 +544,12 @@ export class StreamService {
     }
 
     if (method === 'HEAD') {
-      return this.#headDirectResponse(resolved, parsedRange, rangeHeader);
+      return this.#headDirectResponse(resolved, byteRange, requestedRange);
     }
 
-    const { resolved: latest, response } = await this.#fetchWithRefresh(
+    const { resolved: streamInfo, response } = await this.#fetchWithRefresh(
       videoId,
-      rangeHeader,
+      range,
       signal,
     );
 
@@ -474,8 +557,8 @@ export class StreamService {
       const headers = new Headers({ 'Accept-Ranges': 'bytes' });
       const contentRange = response.headers.get('content-range');
       if (contentRange) headers.set('Content-Range', contentRange);
-      else if (latest.contentLength) {
-        headers.set('Content-Range', `bytes */${latest.contentLength}`);
+      else if (streamInfo.contentLength) {
+        headers.set('Content-Range', `bytes */${streamInfo.contentLength}`);
       }
       await response.body?.cancel().catch(() => undefined);
       return new Response(null, { status: 416, headers });
@@ -498,74 +581,33 @@ export class StreamService {
       );
     }
 
-    const headers = new Headers();
-    headers.set('Content-Type', latest.mimeType);
-    headers.set('Accept-Ranges', 'bytes');
-    headers.set('Cache-Control', 'no-store');
-
-    const contentLength = response.headers.get('content-length');
-    let contentRange = response.headers.get('content-range');
-
-    if (rangeHeader !== undefined) {
-      if (!contentRange && parsedRange && latest.contentLength) {
-        contentRange = `bytes ${parsedRange.start}-${parsedRange.end}/${latest.contentLength}`;
-      }
-      if (contentRange) headers.set('Content-Range', contentRange);
-      if (contentLength) {
-        headers.set('Content-Length', contentLength);
-      } else if (parsedRange) {
-        headers.set(
-          'Content-Length',
-          String(parsedRange.end - parsedRange.start + 1),
-        );
-      }
-      return new Response(response.body, {
-        status: response.status === 206 ? 206 : 200,
-        headers,
-      });
-    }
-
-    // The upstream request covered the full known track; expose it to the
-    // client as a normal 200 even though googlevideo answered with 206.
-    const total =
-      latest.contentLength ?? parseContentRangeTotal(contentRange);
-    if (total) {
-      headers.set('Content-Length', String(total));
-    } else if (contentLength) {
-      headers.set('Content-Length', contentLength);
-    }
-
-    return new Response(response.body, { status: 200, headers });
+    const headers = buildStreamHeaders({
+      contentType: streamInfo.mimeType,
+      requestedRange,
+      range: byteRange,
+      totalSize: streamInfo.contentLength,
+      upstreamContentLength: response.headers.get('content-length'),
+      upstreamContentRange: response.headers.get('content-range'),
+    });
+    const status = requestedRange && response.status === 206 ? 206 : 200;
+    return new Response(response.body, { status, headers });
   }
 
   #headDirectResponse(
     resolved: ResolvedAudio,
-    parsedRange: ByteRange | null,
-    rangeHeader: string | undefined,
+    byteRange: ByteRange | null,
+    requestedRange: boolean,
   ): Response {
-    const headers = new Headers({
-      'Content-Type': resolved.mimeType,
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store',
+    const headers = buildStreamHeaders({
+      contentType: resolved.mimeType,
+      requestedRange,
+      range: byteRange,
+      totalSize: resolved.contentLength,
     });
-    if (rangeHeader !== undefined) {
-      if (parsedRange && resolved.contentLength) {
-        headers.set(
-          'Content-Range',
-          `bytes ${parsedRange.start}-${parsedRange.end}/${resolved.contentLength}`,
-        );
-        headers.set(
-          'Content-Length',
-          String(parsedRange.end - parsedRange.start + 1),
-        );
-        return new Response(null, { status: 206, headers });
-      }
-      return new Response(null, { status: 200, headers });
-    }
-    if (resolved.contentLength) {
-      headers.set('Content-Length', String(resolved.contentLength));
-    }
-    return new Response(null, { status: 200, headers });
+    return new Response(null, {
+      status: byteRange ? 206 : 200,
+      headers,
+    });
   }
 
   #cacheFilePath(videoId: string) {
@@ -584,42 +626,42 @@ export class StreamService {
     return null;
   }
 
-  async #openTranscode(
-    videoId: string,
-    resolved: ResolvedAudio,
-    rangeHeader: string | undefined,
-    method: 'GET' | 'HEAD',
-    signal?: AbortSignal,
-  ): Promise<Response> {
+  async #fallbackToFullTranscode(request: StreamRequest): Promise<Response> {
+    const filePath = await this.#ensureTranscoded(request.videoId);
+    return await this.#serveFile(request, filePath);
+  }
+
+  async #openTranscode(request: StreamRequest): Promise<Response> {
+    const { videoId, method, signal } = request;
     const cachedPath = this.#cacheHit(videoId);
     if (cachedPath) {
-      return await this.#serveFile(cachedPath, rangeHeader, method, signal);
+      return await this.#serveFile(request, cachedPath);
     }
 
     if (method === 'HEAD') {
       return new Response(null, {
         status: 200,
-        headers: {
-          'Content-Type': 'audio/mpeg',
-          'Accept-Ranges': 'bytes',
-          'Cache-Control': 'no-store',
-        },
+        headers: buildStreamHeaders({
+          contentType: 'audio/mpeg',
+          requestedRange: false,
+          range: null,
+        }),
       });
     }
 
     const canStreamProgressively =
-      rangeHeader === undefined || /^bytes=0-/i.test(rangeHeader);
+      !request.range ||
+      (request.range.type !== 'suffix' && request.range.start === 0);
 
     if (!canStreamProgressively) {
-      const filePath = await this.#ensureTranscoded(videoId, resolved);
-      return await this.#serveFile(filePath, rangeHeader, method, signal);
+      return await this.#fallbackToFullTranscode(request);
     }
 
     const existing = this.#progressiveJobs.get(videoId);
     if (existing) {
       try {
         const filePath = await existing.promise;
-        return await this.#serveFile(filePath, rangeHeader, method, signal);
+        return await this.#serveFile(request, filePath);
       } catch (error) {
         if (signal?.aborted) {
           throw new AppError(499, 'Client closed request', 'REQUEST_ABORTED');
@@ -628,12 +670,11 @@ export class StreamService {
           videoId,
           error: errorMessage(error),
         });
-        const filePath = await this.#ensureTranscoded(videoId, resolved);
-        return await this.#serveFile(filePath, rangeHeader, method, signal);
+        return await this.#fallbackToFullTranscode(request);
       }
     }
 
-    const job = this.#startProgressive(videoId, resolved, signal);
+    const job = this.#startProgressive(request);
     try {
       await job.firstByte;
     } catch (error) {
@@ -644,32 +685,45 @@ export class StreamService {
         videoId,
         error: errorMessage(error),
       });
-      const filePath = await this.#ensureTranscoded(videoId, resolved);
-      return await this.#serveFile(filePath, rangeHeader, method, signal);
+      return await this.#fallbackToFullTranscode(request);
     }
 
-    const headers = new Headers({
-      'Content-Type': 'audio/mpeg',
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store',
-    });
     return new Response(
       Readable.toWeb(job.stream) as unknown as ReadableStream<Uint8Array>,
-      { status: 200, headers },
+      {
+        status: 200,
+        headers: buildStreamHeaders({
+          contentType: 'audio/mpeg',
+          requestedRange: false,
+          range: null,
+        }),
+      },
     );
   }
 
-  #startProgressive(
-    videoId: string,
-    initialResolved: ResolvedAudio,
-    signal?: AbortSignal,
-  ): ProgressiveJob {
+  #spawnFfmpeg(
+    input: string,
+    output: string,
+    pipeInput: boolean,
+  ): ChildProcess {
+    const child = spawn(
+      this.#config.ffmpegPath,
+      ffmpegArgs(input, output),
+      {
+        stdio: pipeInput
+          ? ['pipe', 'pipe', 'pipe']
+          : ['ignore', 'ignore', 'pipe'],
+      },
+    );
+    this.#activeChildren.add(child);
+    return child;
+  }
+
+  #startProgressive(request: StreamRequest): ProgressiveJob {
+    const { videoId, signal } = request;
     const filePath = this.#cacheFilePath(videoId);
     mkdirSync(this.#config.cacheDir, { recursive: true });
-    const suffix = `${process.pid}.${Date.now()}.${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    const tmpPath = `${filePath}.${suffix}.part`;
+    const tmpPath = tempPathFor(filePath, 'part');
     const output = new PassThrough();
     output.on('error', () => undefined);
     const fetchController = new AbortController();
@@ -742,7 +796,6 @@ export class StreamService {
     }
 
     const run = (async () => {
-      await this.#ensureContentLength(videoId, initialResolved, fetchController.signal);
       const { response } = await this.#fetchWithRefresh(
         videoId,
         undefined,
@@ -758,27 +811,8 @@ export class StreamService {
         );
       }
 
-      const activeChild = spawn(
-        this.#config.ffmpegPath,
-        [
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-i',
-          'pipe:0',
-          '-vn',
-          '-c:a',
-          'libmp3lame',
-          '-q:a',
-          '4',
-          '-f',
-          'mp3',
-          'pipe:1',
-        ],
-        { stdio: ['pipe', 'pipe', 'pipe'] },
-      );
+      const activeChild = this.#spawnFfmpeg('pipe:0', 'pipe:1', true);
       child = activeChild;
-      this.#activeChildren.add(activeChild);
 
       let stderr = '';
       activeChild.stderr?.on('data', (chunk: Buffer) => {
@@ -786,29 +820,20 @@ export class StreamService {
       });
 
       const ffmpegExit = new Promise<void>((resolve, reject) => {
-        activeChild.once('error', (error) => {
+        let exitSettled = false;
+        const finish = (error?: Error) => {
+          if (exitSettled) return;
+          exitSettled = true;
           this.#activeChildren.delete(activeChild);
-          reject(
-            new AppError(
-              502,
-              `ffmpeg could not start (${this.#config.ffmpegPath}): ${error.message}`,
-              'TRANSCODE_FAILED',
-              { cause: error },
-            ),
-          );
+          if (error) reject(error);
+          else resolve();
+        };
+        activeChild.once('error', (error) => {
+          finish(ffmpegStartError(this.#config.ffmpegPath, error));
         });
         activeChild.once('close', (code) => {
-          this.#activeChildren.delete(activeChild);
-          if (code === 0) resolve();
-          else {
-            reject(
-              new AppError(
-                502,
-                `ffmpeg exited with code ${code}: ${stderr.trim().slice(0, 500)}`,
-                'TRANSCODE_FAILED',
-              ),
-            );
-          }
+          if (code === 0) finish();
+          else finish(ffmpegExitError(code, stderr));
         });
       });
 
@@ -883,26 +908,17 @@ export class StreamService {
     };
 
     this.#progressiveJobs.set(videoId, job);
-    promise.then(
-      () => {
-        if (this.#progressiveJobs.get(videoId) === job) {
-          this.#progressiveJobs.delete(videoId);
-        }
-      },
-      () => {
-        if (this.#progressiveJobs.get(videoId) === job) {
-          this.#progressiveJobs.delete(videoId);
-        }
-      },
-    );
+    const removeJob = () => {
+      if (this.#progressiveJobs.get(videoId) === job) {
+        this.#progressiveJobs.delete(videoId);
+      }
+    };
+    promise.then(removeJob, removeJob);
 
     return job;
   }
 
-  async #ensureTranscoded(
-    videoId: string,
-    initialResolved: ResolvedAudio,
-  ): Promise<string> {
+  async #ensureTranscoded(videoId: string): Promise<string> {
     const cached = this.#cacheHit(videoId);
     if (cached) return cached;
 
@@ -922,7 +938,7 @@ export class StreamService {
     if (existing) return await existing;
 
     const filePath = this.#cacheFilePath(videoId);
-    const job = this.#transcodeJob(videoId, initialResolved, filePath);
+    const job = this.#transcodeJob(videoId, filePath);
     const tracked = job.finally(() => {
       if (this.#transcodeJobs.get(videoId) === tracked) {
         this.#transcodeJobs.delete(videoId);
@@ -932,39 +948,17 @@ export class StreamService {
     return await tracked;
   }
 
-  async #transcodeJob(
-    videoId: string,
-    initialResolved: ResolvedAudio,
-    filePath: string,
-  ): Promise<string> {
+  async #transcodeJob(videoId: string, filePath: string): Promise<string> {
     mkdirSync(this.#config.cacheDir, { recursive: true });
-    const suffix = `${process.pid}.${Date.now()}.${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    const tmpPath = `${filePath}.${suffix}.part`;
-    const inputPath = `${filePath}.${suffix}.input`;
+    const tmpPath = tempPathFor(filePath, 'part');
+    const inputPath = tempPathFor(filePath, 'input');
 
     try {
-      let resolved = await this.#ensureContentLength(videoId, initialResolved);
-      let response = await this.#fetchSource(
-        resolved,
-        this.#upstreamRange(resolved),
-        { signal: this.#shutdown.signal },
+      const { response } = await this.#fetchWithRefresh(
+        videoId,
+        undefined,
+        this.#shutdown.signal,
       );
-
-      if ([401, 403, 404, 410].includes(response.status)) {
-        await response.body?.cancel().catch(() => undefined);
-        this.#cache.delete(videoId);
-        resolved = await this.#ensureContentLength(
-          videoId,
-          await this.resolve(videoId, true),
-        );
-        response = await this.#fetchSource(
-          resolved,
-          this.#upstreamRange(resolved),
-          { signal: this.#shutdown.signal },
-        );
-      }
 
       if (!response.ok || !response.body) {
         await response.body?.cancel().catch(() => undefined);
@@ -1000,26 +994,7 @@ export class StreamService {
 
   async #runFfmpeg(inputPath: string, outputPath: string): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(
-        this.#config.ffmpegPath,
-        [
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-i',
-          inputPath,
-          '-vn',
-          '-c:a',
-          'libmp3lame',
-          '-q:a',
-          '4',
-          '-f',
-          'mp3',
-          outputPath,
-        ],
-        { stdio: ['ignore', 'ignore', 'pipe'] },
-      );
-      this.#activeChildren.add(child);
+      const child = this.#spawnFfmpeg(inputPath, outputPath, false);
 
       let stderr = '';
       let settled = false;
@@ -1035,39 +1010,25 @@ export class StreamService {
         if (stderr.length < 4000) stderr += chunk.toString();
       });
       child.once('error', (error) => {
-        finish(
-          new Error(
-            `ffmpeg could not start (${this.#config.ffmpegPath}): ${error.message}`,
-          ),
-        );
+        finish(ffmpegStartError(this.#config.ffmpegPath, error));
       });
       child.once('close', (code) => {
-        if (code === 0) {
-          finish();
-        } else {
-          finish(
-            new AppError(
-              502,
-              `ffmpeg exited with code ${code}: ${stderr.trim().slice(0, 500)}`,
-              'TRANSCODE_FAILED',
-            ),
-          );
-        }
+        if (code === 0) finish();
+        else finish(ffmpegExitError(code, stderr));
       });
     });
   }
 
   async #serveFile(
+    request: StreamRequest,
     filePath: string,
-    rangeHeader: string | undefined,
-    method: 'GET' | 'HEAD',
-    signal?: AbortSignal,
   ): Promise<Response> {
     const { size } = statSync(filePath);
+    const requestedRange = request.range !== undefined;
     let range: ByteRange | null = null;
-    if (rangeHeader !== undefined) {
+    if (request.range) {
       try {
-        range = parseByteRange(rangeHeader, size);
+        range = resolveRange(request.range, size);
       } catch {
         return new Response(null, {
           status: 416,
@@ -1079,42 +1040,34 @@ export class StreamService {
       }
     }
 
+    const headers = buildStreamHeaders({
+      contentType: 'audio/mpeg',
+      requestedRange,
+      range,
+      totalSize: size,
+    });
+    const status = range ? 206 : 200;
+
+    if (request.method === 'HEAD' || size === 0) {
+      return new Response(null, { status, headers });
+    }
+
     const start = range?.start ?? 0;
     const end = range?.end ?? Math.max(0, size - 1);
-    const length = size === 0 ? 0 : end - start + 1;
-    const headers = new Headers({
-      'Content-Type': 'audio/mpeg',
-      'Accept-Ranges': 'bytes',
-      'Content-Length': String(length),
-      'Cache-Control': 'no-store',
-    });
-
-    if (range) {
-      headers.set('Content-Range', `bytes ${start}-${end}/${size}`);
-    }
-
-    if (method === 'HEAD' || size === 0) {
-      return new Response(null, {
-        status: range ? 206 : 200,
-        headers,
-      });
-    }
-
     const stream = createReadStream(filePath, { start, end });
-    if (signal) {
+    if (request.signal) {
       const onAbort = () => stream.destroy();
-      if (signal.aborted) stream.destroy();
+      if (request.signal.aborted) stream.destroy();
       else {
-        signal.addEventListener('abort', onAbort, { once: true });
-        stream.once('close', () => signal.removeEventListener('abort', onAbort));
+        request.signal.addEventListener('abort', onAbort, { once: true });
+        stream.once('close', () =>
+          request.signal?.removeEventListener('abort', onAbort),
+        );
       }
     }
     return new Response(
       Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>,
-      {
-        status: range ? 206 : 200,
-        headers,
-      },
+      { status, headers },
     );
   }
 }

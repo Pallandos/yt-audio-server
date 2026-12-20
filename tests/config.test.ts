@@ -8,13 +8,14 @@ import {
   loadConfig,
   parseCookieSource,
   parseCookieText,
-  readCookieHeader,
 } from '../src/config.js';
 import {
   redactString,
   setLogLevel,
   setLogSink,
 } from '../src/util/logger.js';
+
+import { testConfig } from './test-config.js';
 
 test('loadConfig applies defaults and safe bounds', () => {
   const config = loadConfig({}, '/srv/app');
@@ -100,48 +101,20 @@ test('parseCookieSource reads cookie files and reports missing files', () => {
   try {
     const file = join(dir, 'cookies.txt');
     writeFileSync(file, 'SID=file-value; PREF=f1\n');
-    const fromFile = parseCookieSource({
-      host: '127.0.0.1',
-      port: 1,
-      dataDir: dir,
-      cacheDir: join(dir, 'cache'),
-      stateFile: join(dir, 'state.json'),
-      cookieFile: file,
-      disablePoToken: true,
-      poTokenAttempts: 1,
-      audioPreference: 'aac',
-      ffmpegPath: 'ffmpeg',
-      streamCacheTtlMs: 1000,
-    });
-    assert.equal(fromFile.header, 'SID=file-value; PREF=f1');
-
-    const missing = parseCookieSource({
-      host: '127.0.0.1',
-      port: 1,
-      dataDir: dir,
-      cacheDir: join(dir, 'cache'),
-      stateFile: join(dir, 'state.json'),
-      cookieFile: join(dir, 'missing.txt'),
-      disablePoToken: true,
-      poTokenAttempts: 1,
-      audioPreference: 'aac',
-      ffmpegPath: 'ffmpeg',
-      streamCacheTtlMs: 1000,
-    });
-    assert.equal(missing.header, undefined);
-    assert.equal(readCookieHeader({
-      host: '127.0.0.1',
-      port: 1,
-      dataDir: dir,
-      cacheDir: join(dir, 'cache'),
-      stateFile: join(dir, 'state.json'),
-      cookie: 'SID=inline',
-      disablePoToken: true,
-      poTokenAttempts: 1,
-      audioPreference: 'aac',
-      ffmpegPath: 'ffmpeg',
-      streamCacheTtlMs: 1000,
-    }), 'SID=inline');
+    assert.equal(
+      parseCookieSource(testConfig({ dataDir: dir, cookieFile: file })).header,
+      'SID=file-value; PREF=f1',
+    );
+    assert.equal(
+      parseCookieSource(
+        testConfig({ dataDir: dir, cookieFile: join(dir, 'missing.txt') }),
+      ).header,
+      undefined,
+    );
+    assert.equal(
+      parseCookieSource(testConfig({ dataDir: dir, cookie: 'SID=inline' })).header,
+      'SID=inline',
+    );
   } finally {
     if (previousLevel === undefined) delete process.env.LOG_LEVEL;
     else process.env.LOG_LEVEL = previousLevel;
@@ -163,13 +136,18 @@ test('logger redacts tokens, cookies and stream query secrets', async () => {
     const { logger } = await import('../src/util/logger.js');
     logger.info('request', {
       token: 'secret-token',
+      tokenAvailable: true,
       cookie: 'SID=secret',
+      cookieConfigured: true,
       nested: { url: 'https://x.test/?token=abc' },
       path: '/api/health',
     });
     const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
     assert.equal(parsed.token, '[REDACTED]');
+    assert.equal(parsed.tokenAvailable, '[REDACTED]');
     assert.equal(parsed.cookie, '[REDACTED]');
+    // Explicit allowlisted status metadata stays visible.
+    assert.equal(parsed.cookieConfigured, true);
     assert.deepEqual(parsed.nested, {
       url: 'https://x.test/?token=[REDACTED]',
     });

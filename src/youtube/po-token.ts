@@ -3,7 +3,7 @@ import type { WebPoSignalOutput } from 'bgutils-js/shared-types';
 import { buildURL, getHeaders } from 'bgutils-js/utils';
 import { WebPoMinter } from 'bgutils-js/webpo';
 import { Window } from 'happy-dom';
-import { Platform, type Innertube, type Types } from 'youtubei.js';
+import { Platform, type Types } from 'youtubei.js';
 
 import type { Config } from '../config.js';
 import { errorMessage } from '../errors.js';
@@ -230,7 +230,6 @@ async function createMinterAttempts(
  * cannot swap the global window out from under each other.
  */
 export function createPoTokenMinter(
-  _yt: Innertube,
   config: Config,
 ): Promise<WebPoMinter> {
   const run = creationChain.then(
@@ -242,9 +241,4 @@ export function createPoTokenMinter(
     () => undefined,
   );
   return run;
-}
-
-/** @internal for diagnostics/tests */
-export function hasManagedPoTokenWindow(): boolean {
-  return managedWindow !== null;
 }

@@ -1,6 +1,5 @@
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   rmSync,
   statSync,
@@ -126,8 +125,4 @@ export function pruneCacheDir(
     }
   }
   return { removed, bytesFreed };
-}
-
-export function ensureCacheDir(cacheDir: string): void {
-  mkdirSync(cacheDir, { recursive: true });
 }

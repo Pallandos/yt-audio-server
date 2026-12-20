@@ -1,31 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 import test from 'node:test';
 
-import type { Config } from '../src/config.js';
 import type { AppContext } from '../src/context.js';
 import { isAuthorized } from '../src/http/auth.js';
 import { createApp } from '../src/http/server.js';
 import { SessionStore } from '../src/player/session.js';
 
-function testConfig(partial: Partial<Config> = {}): Config {
-  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-http-'));
-  return {
-    host: '127.0.0.1',
-    port: 0,
-    dataDir: dir,
-    cacheDir: join(dir, 'cache'),
-    stateFile: join(dir, 'state.json'),
-    disablePoToken: true,
-    poTokenAttempts: 1,
-    audioPreference: 'aac',
-    ffmpegPath: 'ffmpeg',
-    streamCacheTtlMs: 1000,
-    ...partial,
-  };
-}
+import { testConfig } from './test-config.js';
 
 test('isAuthorized accepts bearer header and query token', () => {
   assert.equal(isAuthorized(undefined, undefined, undefined), true);
@@ -63,11 +45,20 @@ test('health and auth middleware work without YouTube', async () => {
     const body = (await authorized.json()) as {
       ok: boolean;
       authEnabled: boolean;
+      version: string;
       youtube: { state: string };
+      readiness: {
+        ready: boolean;
+        checks: { youtube: string; ffmpeg: string; state: string };
+      };
     };
     assert.equal(body.ok, true);
     assert.equal(body.authEnabled, true);
     assert.equal(body.youtube.state, 'idle');
+    assert.match(body.version, /^\d+\.\d+\.\d+/);
+    assert.equal(body.readiness.ready, false);
+    assert.equal(body.readiness.checks.youtube, 'degraded');
+    assert.equal(body.readiness.checks.state, 'ok');
 
     const state = await app.request('/api/state?token=secret');
     assert.equal(state.status, 200);

@@ -6,8 +6,8 @@ import { AppError } from '../errors.js';
 import type { Track } from '../player/types.js';
 import {
   formatZodError,
+  isValidVideoId,
   searchQuerySchema,
-  videoIdSchema,
 } from '../validation.js';
 
 import { mapYouTubeError } from './errors.js';
@@ -37,7 +37,6 @@ const MAX_CONTINUATIONS = 200;
 
 interface StoredContinuation {
   page: SearchPageLike;
-  kind: 'initial' | 'continuation';
   createdAt: number;
 }
 
@@ -56,16 +55,13 @@ function pruneContinuations(now = Date.now()): void {
   }
 }
 
-function storeContinuation(
-  page: SearchPageLike,
-  kind: StoredContinuation['kind'],
-): string | undefined {
+function storeContinuation(page: SearchPageLike): string | undefined {
   if (!page.has_continuation || typeof page.getContinuation !== 'function') {
     return undefined;
   }
   pruneContinuations();
   const id = randomUUID().replace(/-/g, '').slice(0, 24);
-  continuations.set(id, { page, kind, createdAt: Date.now() });
+  continuations.set(id, { page, createdAt: Date.now() });
   return id;
 }
 
@@ -110,7 +106,7 @@ export function parseDurationSeconds(
 export function mapSearchItem(item: SearchItemLike): Track | null {
   if (!item || typeof item !== 'object') return null;
   const videoId = typeof item.id === 'string' ? item.id.trim() : item.id;
-  if (!videoIdSchema.safeParse(videoId).success) return null;
+  if (!isValidVideoId(videoId)) return null;
   const title = typeof item.title === 'string' ? item.title.trim() : '';
   if (!title) return null;
 
@@ -181,7 +177,7 @@ export async function searchTracksPage(
         ? nextContents
         : nextContents?.contents;
       const results = mapItems(rawItems, limit);
-      const continuation = storeContinuation(nextPage, 'continuation');
+      const continuation = storeContinuation(nextPage);
       return { results, ...(continuation ? { continuation } : {}) };
     }
 
@@ -198,7 +194,7 @@ export async function searchTracksPage(
     }
 
     const results = mapItems(items, limit);
-    const continuation = storeContinuation(result, 'initial');
+    const continuation = storeContinuation(result);
     return { results, ...(continuation ? { continuation } : {}) };
   } catch (error) {
     if (error instanceof AppError) throw error;
@@ -227,7 +223,7 @@ export async function getTrackInfo(
   yt: Innertube,
   videoId: string,
 ): Promise<Track> {
-  if (!videoIdSchema.safeParse(videoId).success) {
+  if (!isValidVideoId(videoId)) {
     throw new AppError(400, 'Invalid videoId', 'BAD_VIDEO_ID');
   }
 

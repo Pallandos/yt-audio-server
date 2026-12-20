@@ -33,15 +33,13 @@ function ensureWritableDir(dir: string): void {
 async function main() {
   loadDotEnv();
   const config = loadConfig();
-  setLogLevel(config.logLevel ?? 'info');
+  setLogLevel(config.logLevel);
 
   ensureWritableDir(config.dataDir);
   ensureWritableDir(config.cacheDir);
 
   const shutdown = new ShutdownController();
-  const stateDbFile =
-    config.stateDbFile ?? config.stateFile.replace(/\.json$/i, '.sqlite');
-  const session = new SessionStore(stateDbFile, {
+  const session = new SessionStore(config.stateDbFile, {
     legacyJsonPath: config.stateFile,
   });
   const youtube = new YouTubeService(config);
@@ -125,7 +123,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  logger.error('Fatal startup error', { error: errorMessage(error) });
-  console.error(error);
+  logger.error('Fatal startup error', { error });
   process.exit(1);
 });

@@ -17,6 +17,14 @@ type LogSink = (line: string) => void;
 const SENSITIVE_KEY_RE =
   /authorization|cookie|token|password|secret|credential/i;
 
+// Exact names that are safe to log even though they contain a sensitive word.
+// New sensitive-looking fields are redacted by default.
+const NON_SECRET_KEY_ALLOWLIST = new Set([
+  'cookieConfigured',
+  'cookieCount',
+  'poTokenConfigured',
+]);
+
 let configuredLevel: LogLevel = 'info';
 let sink: LogSink = (line) => {
   // Keep structured logs on stderr so stdout remains clean for tooling.
@@ -25,10 +33,6 @@ let sink: LogSink = (line) => {
 
 export function setLogLevel(level: LogLevel): void {
   configuredLevel = level;
-}
-
-export function getLogLevel(): LogLevel {
-  return configuredLevel;
 }
 
 /** @internal test hook */
@@ -77,13 +81,8 @@ function sanitizeValue(value: unknown, depth = 0): unknown {
     const record = value as Record<string, unknown>;
     const clean: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
-      if (SENSITIVE_KEY_RE.test(key)) {
-        const isStatusPrimitive =
-          (typeof item === 'boolean' ||
-            typeof item === 'number' ||
-            item === null) &&
-          /(?:Configured|Enabled|Count|Available|Skipped)$/i.test(key);
-        clean[key] = isStatusPrimitive ? item : '[REDACTED]';
+      if (SENSITIVE_KEY_RE.test(key) && !NON_SECRET_KEY_ALLOWLIST.has(key)) {
+        clean[key] = '[REDACTED]';
       } else {
         clean[key] = sanitizeValue(item, depth + 1);
       }

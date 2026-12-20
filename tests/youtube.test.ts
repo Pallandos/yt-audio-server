@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 import test from 'node:test';
 
-import type { Config } from '../src/config.js';
 import { AppError } from '../src/errors.js';
 import { scopedPlayer, type YouTubeService } from '../src/youtube/client.js';
 import {
@@ -20,22 +17,7 @@ import {
 } from '../src/youtube/search.js';
 import { StreamService } from '../src/youtube/stream.js';
 
-function testConfig(partial: Partial<Config> = {}): Config {
-  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-youtube-'));
-  return {
-    host: '127.0.0.1',
-    port: 0,
-    dataDir: dir,
-    cacheDir: join(dir, 'cache'),
-    stateFile: join(dir, 'state.json'),
-    disablePoToken: true,
-    poTokenAttempts: 1,
-    audioPreference: 'aac',
-    ffmpegPath: 'ffmpeg',
-    streamCacheTtlMs: 1000,
-    ...partial,
-  };
-}
+import { testConfig } from './test-config.js';
 
 test('mapSearchItem normalizes search result shapes', () => {
   assert.deepEqual(
@@ -186,6 +168,19 @@ test('playability and upstream errors have clear failure modes', () => {
   const generic = playabilityError({ status: 'ERROR', reason: 'Boom' });
   assert.equal(generic?.code, 'TRACK_NOT_PLAYABLE');
 
+  // Word boundaries avoid matching "age" inside unrelated words.
+  const messageReason = playabilityError({
+    status: 'UNPLAYABLE',
+    reason: 'Message page unavailable',
+  });
+  assert.equal(messageReason?.code, 'TRACK_NOT_PLAYABLE');
+
+  const expiredPlayable = playabilityError({
+    status: 'UNPLAYABLE',
+    reason: 'Cookies expired',
+  });
+  assert.equal(expiredPlayable?.code, 'AUTH_REQUIRED');
+
   const expired = mapYouTubeError(
     new Error('Request failed: cookie expired'),
     'YT_INFO_FAILED',
@@ -198,6 +193,18 @@ test('playability and upstream errors have clear failure modes', () => {
     'Search failed',
   );
   assert.equal(mappedBot.code, 'YT_BOT_CHECK');
+  const ageError = mapYouTubeError(
+    new Error('This is an age restricted track'),
+    'YT_INFO_FAILED',
+    'Could not fetch track info',
+  );
+  assert.equal(ageError.code, 'YT_AGE_RESTRICTED');
+  const accountError = mapYouTubeError(
+    new Error('Available to members only'),
+    'YT_INFO_FAILED',
+    'Could not fetch track info',
+  );
+  assert.equal(accountError.code, 'YT_ACCOUNT_RESTRICTED');
   const genericError = mapYouTubeError(
     new Error('network down'),
     'YT_INFO_FAILED',

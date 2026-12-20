@@ -11,25 +11,37 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
 import { logger } from '../util/logger.js';
 import {
+  isValidVideoId,
   persistedStateSchema,
-  storedTrackSchema,
-  VIDEO_ID_RE,
+  trackSchema,
 } from '../validation.js';
 
 import type { PlayerState, Track } from './types.js';
 
-export const STATE_SCHEMA_VERSION = 1;
+const STATE_SCHEMA_VERSION = 1;
 
-export function isValidVideoId(value: unknown): value is string {
-  return typeof value === 'string' && VIDEO_ID_RE.test(value);
-}
+const SCHEMA_SQL = `
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    schema_version INTEGER NOT NULL,
+    current_index INTEGER NOT NULL,
+    is_playing INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS queue_items (
+    position INTEGER PRIMARY KEY,
+    track_json TEXT NOT NULL
+  );
+`;
 
-export function isValidTrack(value: unknown): value is Track {
-  return storedTrackSchema.safeParse(value).success;
-}
-
-export function normalizeTrack(track: Track): Track {
-  const parsed = storedTrackSchema.safeParse(track);
+function normalizeTrack(track: Track): Track {
+  const parsed = trackSchema.safeParse(track);
   if (parsed.success) return parsed.data;
   return {
     videoId: track.videoId,
@@ -41,9 +53,39 @@ export function normalizeTrack(track: Track): Track {
   };
 }
 
-export interface SessionStoreOptions {
-  /** Legacy JSON snapshot path to migrate once. */
-  legacyJsonPath?: string;
+function parseStoredTracks(values: unknown[]): Track[] {
+  const tracks: Track[] = [];
+  for (const value of values) {
+    const parsed = trackSchema.safeParse(value);
+    if (parsed.success) tracks.push(parsed.data);
+  }
+  return tracks;
+}
+
+function decodeQueueRows(rows: { track_json?: string }[]): Track[] {
+  return parseStoredTracks(
+    rows.map((row) => {
+      try {
+        return JSON.parse(row.track_json ?? '');
+      } catch {
+        // Skip an unreadable individual row but keep the rest of the queue.
+        return null;
+      }
+    }),
+  );
+}
+
+function snapshotFrom(queue: Track[], rawIndex: number): PlayerState {
+  const currentIndex =
+    queue.length === 0
+      ? -1
+      : Math.min(Math.max(rawIndex, 0), queue.length - 1);
+  return {
+    queue,
+    currentIndex,
+    isPlaying: false,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 interface ResolvedStatePaths {
@@ -51,7 +93,7 @@ interface ResolvedStatePaths {
   legacyPath?: string;
 }
 
-export function resolveStatePaths(
+function resolveStatePaths(
   statePath: string,
   legacyJsonPath?: string,
 ): ResolvedStatePaths {
@@ -73,6 +115,11 @@ export function resolveStatePaths(
     dbPath: dbPath === statePath ? `${statePath}.sqlite` : dbPath,
     legacyPath: statePath,
   };
+}
+
+interface SessionStoreOptions {
+  /** Legacy JSON snapshot path to migrate once. */
+  legacyJsonPath?: string;
 }
 
 export class SessionStore extends EventEmitter {
@@ -113,36 +160,64 @@ export class SessionStore extends EventEmitter {
   #openDatabase(): boolean {
     try {
       mkdirSync(dirname(this.#dbPath), { recursive: true });
-      this.#db = new DatabaseSync(this.#dbPath);
-      this.#db.exec(`
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        CREATE TABLE IF NOT EXISTS meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS state (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          schema_version INTEGER NOT NULL,
-          current_index INTEGER NOT NULL,
-          is_playing INTEGER NOT NULL DEFAULT 0,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS queue_items (
-          position INTEGER PRIMARY KEY,
-          track_json TEXT NOT NULL
-        );
-      `);
-      this.#prepareStatements();
-      this.#checkSchemaVersion();
+      this.#connectAndInitSchema();
       return true;
     } catch (error) {
       logger.warn('Could not open state database, recovering with a fresh store', {
         path: this.#dbPath,
         error: (error as Error).message,
       });
-      this.#recoverCorruptDatabase();
-      return this.#db !== null;
+      this.#closeDatabaseHandle();
+      this.#quarantineDatabaseFiles();
+      try {
+        this.#connectAndInitSchema();
+        return true;
+      } catch (recoveryError) {
+        logger.error('Could not create a fresh state database', {
+          path: this.#dbPath,
+          error: (recoveryError as Error).message,
+        });
+        this.#closeDatabaseHandle();
+        return false;
+      }
+    }
+  }
+
+  #connectAndInitSchema(): void {
+    this.#db = new DatabaseSync(this.#dbPath);
+    this.#db.exec(SCHEMA_SQL);
+    this.#prepareStatements();
+    this.#checkSchemaVersion();
+  }
+
+  #closeDatabaseHandle(): void {
+    try {
+      this.#db?.close();
+    } catch {
+      // ignore close errors on a corrupt handle
+    }
+    this.#db = null;
+    this.#stmtSelectState = null;
+    this.#stmtSelectQueue = null;
+    this.#stmtDeleteQueue = null;
+    this.#stmtInsertQueue = null;
+    this.#stmtUpsertState = null;
+  }
+
+  #quarantineDatabaseFiles(): void {
+    const stamp = Date.now();
+    for (const suffix of ['', '-wal', '-shm']) {
+      const file = `${this.#dbPath}${suffix}`;
+      if (!existsSync(file)) continue;
+      try {
+        renameSync(file, `${file}.corrupt-${stamp}`);
+      } catch {
+        try {
+          rmSync(file, { force: true });
+        } catch {
+          // best effort
+        }
+      }
     }
   }
 
@@ -206,63 +281,6 @@ export class SessionStore extends EventEmitter {
     }
   }
 
-  #recoverCorruptDatabase(): void {
-    try {
-      this.#db?.close();
-    } catch {
-      // ignore close errors on a corrupt handle
-    }
-    this.#db = null;
-    this.#stmtSelectState = null;
-    this.#stmtSelectQueue = null;
-    this.#stmtDeleteQueue = null;
-    this.#stmtInsertQueue = null;
-    this.#stmtUpsertState = null;
-
-    const stamp = Date.now();
-    for (const suffix of ['', '-wal', '-shm']) {
-      const file = `${this.#dbPath}${suffix}`;
-      if (!existsSync(file)) continue;
-      try {
-        renameSync(file, `${file}.corrupt-${stamp}`);
-      } catch {
-        try {
-          rmSync(file, { force: true });
-        } catch {
-          // best effort
-        }
-      }
-    }
-
-    try {
-      this.#db = new DatabaseSync(this.#dbPath);
-      this.#db.exec(`
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS state (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          schema_version INTEGER NOT NULL,
-          current_index INTEGER NOT NULL,
-          is_playing INTEGER NOT NULL DEFAULT 0,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS queue_items (
-          position INTEGER PRIMARY KEY,
-          track_json TEXT NOT NULL
-        );
-      `);
-      this.#prepareStatements();
-      this.#checkSchemaVersion();
-    } catch (error) {
-      logger.error('Could not create a fresh state database', {
-        path: this.#dbPath,
-        error: (error as Error).message,
-      });
-      this.#db = null;
-    }
-  }
-
   #loadFromDatabase(): void {
     if (!this.#db || !this.#stmtSelectState || !this.#stmtSelectQueue) return;
     try {
@@ -271,31 +289,12 @@ export class SessionStore extends EventEmitter {
         | undefined;
       if (!row) return;
 
-      const queueRows = this.#stmtSelectQueue.all() as { track_json?: string }[];
-      const queue: Track[] = [];
-      for (const queueRow of queueRows) {
-        try {
-          const raw = JSON.parse(queueRow.track_json ?? '');
-          const parsed = storedTrackSchema.safeParse(raw);
-          if (parsed.success) queue.push(parsed.data);
-        } catch {
-          // Skip an unreadable individual row but keep the rest of the queue.
-        }
-      }
-
+      const queueRows = this.#stmtSelectQueue.all() as {
+        track_json?: string;
+      }[];
       const rawIndex =
         typeof row.current_index === 'number' ? row.current_index : -1;
-      const currentIndex =
-        queue.length === 0
-          ? -1
-          : Math.min(Math.max(rawIndex, 0), queue.length - 1);
-
-      this.#state = {
-        queue,
-        currentIndex,
-        isPlaying: false,
-        updatedAt: new Date().toISOString(),
-      };
+      this.#state = snapshotFrom(decodeQueueRows(queueRows), rawIndex);
     } catch (error) {
       logger.warn('Could not load state from database, starting empty', {
         path: this.#dbPath,
@@ -314,24 +313,10 @@ export class SessionStore extends EventEmitter {
     try {
       const raw = JSON.parse(readFileSync(legacyPath, 'utf8')) as unknown;
       const parsed = persistedStateSchema.parse(raw);
-      const queue: Track[] = [];
-      for (const item of parsed.queue) {
-        const track = storedTrackSchema.safeParse(item);
-        if (track.success) queue.push(track.data);
-      }
+      const queue = parseStoredTracks(parsed.queue);
       const rawIndex =
         typeof parsed.currentIndex === 'number' ? parsed.currentIndex : -1;
-      const currentIndex =
-        queue.length === 0
-          ? -1
-          : Math.min(Math.max(rawIndex, 0), queue.length - 1);
-
-      this.#state = {
-        queue,
-        currentIndex,
-        isPlaying: false,
-        updatedAt: new Date().toISOString(),
-      };
+      this.#state = snapshotFrom(queue, rawIndex);
       this.#persist();
       try {
         renameSync(legacyPath, `${legacyPath}.migrated`);
@@ -398,12 +383,7 @@ export class SessionStore extends EventEmitter {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    try {
-      this.#db?.close();
-    } catch {
-      // ignore
-    }
-    this.#db = null;
+    this.#closeDatabaseHandle();
   }
 
   #changed() {

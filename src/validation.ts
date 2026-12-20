@@ -1,13 +1,57 @@
 import { z } from 'zod';
 
-export const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 
 export const jsonObjectSchema = z.record(z.string(), z.unknown());
 
 export const videoIdSchema = z
   .string()
-  .regex(VIDEO_ID_RE, 'Invalid videoId');
+  .regex(VIDEO_ID_PATTERN, 'Invalid videoId');
 
+export function isValidVideoId(value: unknown): value is string {
+  return videoIdSchema.safeParse(value).success;
+}
+
+const artistsSchema = z
+  .array(z.string())
+  .optional()
+  .transform((artists) => {
+    const cleaned = (artists ?? [])
+      .map((artist) => artist.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+    return cleaned.length > 0 ? cleaned : ['Unknown artist'];
+  });
+
+const albumSchema = z
+  .string()
+  .nullable()
+  .optional()
+  .transform((album) => {
+    const trimmed = album?.trim();
+    return trimmed ? trimmed.slice(0, 500) : null;
+  });
+
+const durationSchema = z
+  .number()
+  .optional()
+  .transform((duration) => {
+    if (typeof duration !== 'number' || !Number.isFinite(duration)) return 0;
+    return Math.max(0, Math.round(duration));
+  });
+
+const thumbnailSchema = z
+  .string()
+  .nullable()
+  .optional()
+  .transform((thumbnail) => {
+    if (typeof thumbnail !== 'string' || !thumbnail.startsWith('http')) {
+      return null;
+    }
+    return thumbnail;
+  });
+
+/** Shared by API input, stored queue rows and migrated snapshots. */
 export const trackSchema = z.object({
   videoId: videoIdSchema,
   title: z
@@ -15,81 +59,10 @@ export const trackSchema = z.object({
     .trim()
     .min(1, 'Track title is required')
     .transform((value) => value.slice(0, 500)),
-  artists: z
-    .array(z.string())
-    .optional()
-    .transform((artists) => {
-      const cleaned = (artists ?? [])
-        .map((artist) => artist.trim())
-        .filter(Boolean)
-        .slice(0, 20);
-      return cleaned.length > 0 ? cleaned : ['Unknown artist'];
-    }),
-  album: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((album) => {
-      const trimmed = album?.trim();
-      return trimmed ? trimmed.slice(0, 500) : null;
-    }),
-  duration: z
-    .number()
-    .optional()
-    .transform((duration) => {
-      if (typeof duration !== 'number' || !Number.isFinite(duration)) return 0;
-      return Math.max(0, Math.round(duration));
-    }),
-  thumbnail: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((thumbnail) => {
-      if (typeof thumbnail !== 'string' || !thumbnail.startsWith('http')) {
-        return null;
-      }
-      return thumbnail;
-    }),
-});
-
-/** Persisted/trusted tracks may have slightly looser shapes (e.g. no artists). */
-export const storedTrackSchema = z.object({
-  videoId: videoIdSchema,
-  title: z.string().trim().min(1),
-  artists: z
-    .array(z.string())
-    .optional()
-    .transform((artists) => {
-      const cleaned = (artists ?? [])
-        .map((artist) => artist.trim())
-        .filter(Boolean);
-      return cleaned.length > 0 ? cleaned : ['Unknown artist'];
-    }),
-  album: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((album) => {
-      const trimmed = album?.trim();
-      return trimmed ? trimmed : null;
-    }),
-  duration: z
-    .number()
-    .optional()
-    .transform((duration) => {
-      if (typeof duration !== 'number' || !Number.isFinite(duration)) return 0;
-      return Math.max(0, Math.round(duration));
-    }),
-  thumbnail: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((thumbnail) => {
-      if (typeof thumbnail !== 'string' || !thumbnail.startsWith('http')) {
-        return null;
-      }
-      return thumbnail;
-    }),
+  artists: artistsSchema,
+  album: albumSchema,
+  duration: durationSchema,
+  thumbnail: thumbnailSchema,
 });
 
 export const persistedStateSchema = z.object({
@@ -120,11 +93,6 @@ export const searchQuerySchema = z.object({
 });
 
 export const indexParamSchema = z.coerce.number().int().min(0);
-
-export function parseTrackInput(value: unknown): z.infer<typeof trackSchema> | null {
-  const result = trackSchema.safeParse(value);
-  return result.success ? result.data : null;
-}
 
 export function formatZodError(error: z.ZodError): string {
   const first = error.issues[0];

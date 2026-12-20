@@ -5,8 +5,50 @@ export interface PlayabilityLike {
   reason?: string;
 }
 
-function lowerText(value: string | undefined): string {
-  return (value ?? '').toLowerCase();
+type FailureKind =
+  | 'auth_expired'
+  | 'age'
+  | 'region'
+  | 'account'
+  | 'bot_check'
+  | 'unknown';
+
+/**
+ * Shared keyword classifier for playability reasons and youtubei.js errors.
+ * Both playabilityError and mapYouTubeError map the result to their own
+ * status/code/message envelope.
+ */
+function classifyFailure(text: string, loginRequired = false): FailureKind {
+  const normalized = text.toLowerCase();
+  if (
+    /\bexpired\b|\bcookies?\b|\bunauthori[sz]ed\b|invalid session/.test(
+      normalized,
+    )
+  ) {
+    return 'auth_expired';
+  }
+  if (/\bage\b|confirm your age/.test(normalized)) {
+    return 'age';
+  }
+  if (
+    /\bcountry\b|\bregion\b|not available in your|\bgeo\b/.test(normalized)
+  ) {
+    return 'region';
+  }
+  if (
+    /\bmembers?\b|\bpremium\b|\bpurchase\b|\baccount\b|\bprivate\b/.test(
+      normalized,
+    )
+  ) {
+    return 'account';
+  }
+  if (
+    loginRequired ||
+    /not a bot|bot check|sign in to confirm|login_required/.test(normalized)
+  ) {
+    return 'bot_check';
+  }
+  return 'unknown';
 }
 
 /**
@@ -23,61 +65,46 @@ export function playabilityError(
 
   const status = playability.status;
   const reason = playability.reason?.trim() || status;
-  const text = `${status} ${reason}`.toLowerCase();
+  const kind = classifyFailure(`${status} ${reason}`, status === 'LOGIN_REQUIRED');
 
-  if (text.includes('age') || text.includes('confirm your age')) {
-    return new AppError(
-      422,
-      `Track is age restricted (${status}: ${reason})`,
-      'AGE_RESTRICTED',
-    );
+  switch (kind) {
+    case 'auth_expired':
+      return new AppError(
+        422,
+        `YouTube authentication failed (${status}: ${reason}). Refresh YT_COOKIE.`,
+        'AUTH_REQUIRED',
+      );
+    case 'age':
+      return new AppError(
+        422,
+        `Track is age restricted (${status}: ${reason})`,
+        'AGE_RESTRICTED',
+      );
+    case 'region':
+      return new AppError(
+        422,
+        `Track is region restricted (${status}: ${reason})`,
+        'REGION_RESTRICTED',
+      );
+    case 'account':
+      return new AppError(
+        422,
+        `Track is account restricted (${status}: ${reason})`,
+        'ACCOUNT_RESTRICTED',
+      );
+    case 'bot_check':
+      return new AppError(
+        422,
+        `YouTube requires a sign-in or bot check (${status}: ${reason}). Refresh YT_COOKIE or try again later.`,
+        'BOT_CHECK_REQUIRED',
+      );
+    case 'unknown':
+      return new AppError(
+        422,
+        `Track is not playable (${status}: ${reason})`,
+        'TRACK_NOT_PLAYABLE',
+      );
   }
-
-  if (
-    text.includes('country') ||
-    text.includes('region') ||
-    text.includes('not available in your') ||
-    text.includes('geo')
-  ) {
-    return new AppError(
-      422,
-      `Track is region restricted (${status}: ${reason})`,
-      'REGION_RESTRICTED',
-    );
-  }
-
-  if (
-    text.includes('members') ||
-    text.includes('premium') ||
-    text.includes('purchase') ||
-    text.includes('account') ||
-    text.includes('private')
-  ) {
-    return new AppError(
-      422,
-      `Track is account restricted (${status}: ${reason})`,
-      'ACCOUNT_RESTRICTED',
-    );
-  }
-
-  if (
-    status === 'LOGIN_REQUIRED' ||
-    text.includes('not a bot') ||
-    text.includes('bot check') ||
-    text.includes('sign in to confirm')
-  ) {
-    return new AppError(
-      422,
-      `YouTube requires a sign-in or bot check (${status}: ${reason}). Refresh YT_COOKIE or try again later.`,
-      'BOT_CHECK_REQUIRED',
-    );
-  }
-
-  return new AppError(
-    422,
-    `Track is not playable (${status}: ${reason})`,
-    'TRACK_NOT_PLAYABLE',
-  );
 }
 
 /**
@@ -91,58 +118,47 @@ export function mapYouTubeError(
 ): AppError {
   if (error instanceof AppError) return error;
   const message = errorMessage(error);
-  const text = message.toLowerCase();
+  const kind = classifyFailure(message, /login_required/i.test(message));
 
-  if (
-    text.includes('expired') ||
-    text.includes('cookie') ||
-    text.includes('unauthorized') ||
-    text.includes('invalid session')
-  ) {
-    return new AppError(
-      502,
-      `${prefix}: YouTube authentication failed (expired or invalid cookies). Refresh YT_COOKIE into the server configuration.`,
-      'YT_AUTH_EXPIRED',
-      { cause: error },
-    );
+  switch (kind) {
+    case 'auth_expired':
+      return new AppError(
+        502,
+        `${prefix}: YouTube authentication failed (expired or invalid cookies). Refresh YT_COOKIE into the server configuration.`,
+        'YT_AUTH_EXPIRED',
+        { cause: error },
+      );
+    case 'age':
+      return new AppError(
+        502,
+        `${prefix}: track is age restricted.`,
+        'YT_AGE_RESTRICTED',
+        { cause: error },
+      );
+    case 'region':
+      return new AppError(
+        502,
+        `${prefix}: track is region restricted.`,
+        'YT_REGION_RESTRICTED',
+        { cause: error },
+      );
+    case 'account':
+      return new AppError(
+        502,
+        `${prefix}: track is account restricted.`,
+        'YT_ACCOUNT_RESTRICTED',
+        { cause: error },
+      );
+    case 'bot_check':
+      return new AppError(
+        502,
+        `${prefix}: YouTube requested a sign-in/bot check. Configure fresh cookies or retry later.`,
+        'YT_BOT_CHECK',
+        { cause: error },
+      );
+    case 'unknown':
+      return new AppError(502, `${prefix}: ${message}`, fallbackCode, {
+        cause: error,
+      });
   }
-
-  if (
-    text.includes('not a bot') ||
-    text.includes('bot check') ||
-    text.includes('sign in to confirm') ||
-    text.includes('login_required')
-  ) {
-    return new AppError(
-      502,
-      `${prefix}: YouTube requested a sign-in/bot check. Configure fresh cookies or retry later.`,
-      'YT_BOT_CHECK',
-      { cause: error },
-    );
-  }
-
-  if (text.includes('country') || text.includes('region')) {
-    return new AppError(
-      502,
-      `${prefix}: track is region restricted.`,
-      'YT_REGION_RESTRICTED',
-      { cause: error },
-    );
-  }
-
-  if (text.includes('age restricted') || text.includes('confirm your age')) {
-    return new AppError(
-      502,
-      `${prefix}: track is age restricted.`,
-      'YT_AGE_RESTRICTED',
-      { cause: error },
-    );
-  }
-
-  return new AppError(
-    502,
-    `${prefix}: ${message}`,
-    fallbackCode,
-    { cause: error },
-  );
 }

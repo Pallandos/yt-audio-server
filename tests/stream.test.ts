@@ -22,6 +22,8 @@ import { AppError } from '../src/errors.js';
 import type { YouTubeService } from '../src/youtube/client.js';
 import { StreamService } from '../src/youtube/stream.js';
 
+import { testConfig } from './test-config.js';
+
 interface UpstreamRequestRecord {
   url: string;
   headers: IncomingMessage['headers'];
@@ -142,23 +144,11 @@ function createFixture(options: {
   config?: Partial<Config>;
   playerToken?: (videoId: string) => Promise<string | undefined>;
 }): StreamFixture {
-  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-stream-'));
-  const config: Config = {
-    host: '127.0.0.1',
-    port: 0,
-    dataDir: dir,
-    cacheDir: join(dir, 'cache'),
-    stateFile: join(dir, 'state.json'),
-    disablePoToken: true,
-    poTokenAttempts: 1,
-    audioPreference: 'aac',
-    ffmpegPath: 'ffmpeg',
+  const config = testConfig({
     streamCacheTtlMs: 5000,
     upstreamTimeoutMs: 2000,
-    cacheMaxBytes: 512 * 1024 * 1024,
-    cacheMaxAgeMs: 7 * 24 * 60 * 60 * 1000,
     ...options.config,
-  };
+  });
   let infoCalls = 0;
   const format = {
     itag: 140,
@@ -198,7 +188,7 @@ function createFixture(options: {
     getInfoCalls: () => infoCalls,
     close: () => {
       stream.close();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(config.dataDir, { recursive: true, force: true });
     },
   };
 }

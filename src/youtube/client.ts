@@ -13,8 +13,8 @@ import {
   disposePoTokenGlobals,
 } from './po-token.js';
 
-export const PLAYBACK_TOKEN_TTL_MS = 15 * 60_000;
-export const PLAYBACK_TOKEN_CACHE_MAX = 500;
+const PLAYBACK_TOKEN_TTL_MS = 15 * 60_000;
+const PLAYBACK_TOKEN_CACHE_MAX = 500;
 
 export interface YouTubeRuntime {
   yt: Innertube;
@@ -79,7 +79,7 @@ export async function createYouTubeRuntime(
   if (!sessionToken && !config.disablePoToken) {
     try {
       log('[youtube] Generating Web PoToken minter with BotGuard...');
-      poTokenMinter = await createPoTokenMinter(yt, config);
+      poTokenMinter = await createPoTokenMinter(config);
       const visitorData =
         yt.session.context.client.visitorData || config.visitorData;
       if (visitorData) {
@@ -143,14 +143,12 @@ export function scopedPlayer(
 export class YouTubeService {
   readonly #config: Config;
   #runtimePromise: Promise<YouTubeRuntime> | null = null;
-  #runtime: YouTubeRuntime | null = null;
   #status: YouTubeInitStatus = { state: 'idle' };
   readonly #videoTokens = new Map<
     string,
     { token: string; mintedAt: number }
   >();
   readonly #tokenInFlight = new Map<string, Promise<string>>();
-  #mintingSessionToken: Promise<void> | null = null;
 
   constructor(config: Config) {
     this.#config = config;
@@ -159,11 +157,8 @@ export class YouTubeService {
   #start(): Promise<YouTubeRuntime> {
     if (this.#runtimePromise) return this.#runtimePromise;
 
-    const attempts = Math.max(
-      1,
-      this.#config.youtubeInitAttempts ?? 1,
-    );
-    const backoffMs = Math.max(0, this.#config.youtubeInitBackoffMs ?? 0);
+    const attempts = this.#config.youtubeInitAttempts;
+    const backoffMs = this.#config.youtubeInitBackoffMs;
 
     const promise = (async () => {
       let lastError: unknown;
@@ -177,7 +172,6 @@ export class YouTubeService {
           const runtime = await createYouTubeRuntime(this.#config, (message) => {
             logger.info(message);
           });
-          this.#runtime = runtime;
           this.#status = {
             state: 'ready',
             cookieConfigured: runtime.cookieConfigured,
@@ -248,10 +242,7 @@ export class YouTubeService {
   }
 
   async #refreshMinter(runtime: YouTubeRuntime): Promise<WebPoMinter> {
-    if (this.#mintingSessionToken) {
-      await this.#mintingSessionToken;
-    }
-    const minter = await createPoTokenMinter(runtime.yt, this.#config);
+    const minter = await createPoTokenMinter(this.#config);
     runtime.poTokenMinter = minter;
     runtime.poTokenConfigured = true;
     this.#updatePoTokenError(runtime, undefined);
@@ -264,7 +255,7 @@ export class YouTubeService {
    * video (15 minute TTL, 500-entry cap), refresh the minter once on failure,
    * and fall back to a static env token when no minter is available.
    */
-  async playerToken(videoId: string, options?: { force?: boolean }): Promise<string | undefined> {
+  async playerToken(videoId: string): Promise<string | undefined> {
     const runtime = await this.#start();
     if (!runtime.poTokenMinter) {
       if (runtime.fallbackPlayerToken) return runtime.fallbackPlayerToken;
@@ -274,7 +265,7 @@ export class YouTubeService {
     const now = Date.now();
     this.#pruneVideoTokens(now);
     const cached = this.#videoTokens.get(videoId);
-    if (cached && now - cached.mintedAt < PLAYBACK_TOKEN_TTL_MS && !options?.force) {
+    if (cached && now - cached.mintedAt < PLAYBACK_TOKEN_TTL_MS) {
       // Refresh recency for LRU eviction.
       this.#videoTokens.delete(videoId);
       this.#videoTokens.set(videoId, cached);
@@ -282,7 +273,7 @@ export class YouTubeService {
     }
 
     const existing = this.#tokenInFlight.get(videoId);
-    if (existing && !options?.force) return existing;
+    if (existing) return existing;
 
     const mint = (async (): Promise<string> => {
       let token: string;
@@ -332,10 +323,6 @@ export class YouTubeService {
 
   status(): YouTubeInitStatus {
     return this.#status;
-  }
-
-  runtime(): YouTubeRuntime | null {
-    return this.#runtime;
   }
 
   dispose(): void {

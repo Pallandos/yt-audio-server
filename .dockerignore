@@ -3,4 +3,12 @@ dist
 data
 .git
 .env
+.env.*
+!.env.example
 *.log
+cookies.txt
+cookies.*
+*.cookies
+**/cookies.txt
+**/cookies.*
+**/*.cookies

@@ -562,67 +562,68 @@ function setSearchBusy(busy) {
   btnLoadMore.disabled = busy;
 }
 
-async function doSearch(event) {
-  event.preventDefault();
-  const query = searchInput.value.trim();
-  if (!query) return;
-
-  const requestId = ++searchRequestId;
-  searchQuery = query;
-  searchContinuation = null;
-  searchResultCount = 0;
-  searchResults.replaceChildren(el('p', 'empty', 'Searching…'));
-  searchStatus.textContent = 'Searching…';
-  btnLoadMore.hidden = true;
+async function runSearch({ query, continuation = null, append = false, emptyMessage }) {
+  const isNewSearch = !append;
+  const requestId = isNewSearch ? ++searchRequestId : searchRequestId;
+  if (isNewSearch) {
+    searchQuery = query;
+    searchContinuation = null;
+    searchResultCount = 0;
+    searchResults.replaceChildren(el('p', 'empty', 'Searching…'));
+    searchStatus.textContent = 'Searching…';
+    btnLoadMore.hidden = true;
+    btnLoadMore.textContent = 'Load more';
+  } else {
+    btnLoadMore.textContent = 'Loading…';
+  }
   setSearchBusy(true);
   try {
     showHint('');
-    const data = await api(`/api/search?q=${encodeURIComponent(query)}`);
+    const params = new URLSearchParams({ q: query });
+    if (continuation) params.set('continuation', continuation);
+    const data = await api(`/api/search?${params.toString()}`);
     if (requestId !== searchRequestId) return;
     searchContinuation = data.continuation || null;
-    renderSearchResults(data.results || [], false);
+    renderSearchResults(data.results || [], append);
     if (!data.results || data.results.length === 0) {
-      searchStatus.textContent = 'No results found.';
+      searchStatus.textContent = emptyMessage;
     }
     btnLoadMore.hidden = !searchContinuation;
   } catch (error) {
     if (requestId !== searchRequestId) return;
-    searchResults.replaceChildren(el('p', 'empty', error.message));
-    searchStatus.textContent = '';
+    if (append) {
+      showHint(error.message);
+    } else {
+      searchResults.replaceChildren(el('p', 'empty', error.message));
+      searchStatus.textContent = '';
+    }
   } finally {
     if (requestId === searchRequestId) {
+      btnLoadMore.textContent = 'Load more';
       setSearchBusy(false);
     }
   }
 }
 
+async function doSearch(event) {
+  event.preventDefault();
+  const query = searchInput.value.trim();
+  if (!query) return;
+  await runSearch({
+    query,
+    append: false,
+    emptyMessage: 'No results found.',
+  });
+}
+
 async function loadMoreSearch() {
   if (!searchContinuation || searchLoading) return;
-  const continuation = searchContinuation;
-  const requestId = searchRequestId;
-  const query = searchQuery;
-  btnLoadMore.textContent = 'Loading…';
-  setSearchBusy(true);
-  try {
-    showHint('');
-    const data = await api(
-      `/api/search?q=${encodeURIComponent(query)}&continuation=${encodeURIComponent(continuation)}`,
-    );
-    if (requestId !== searchRequestId) return;
-    searchContinuation = data.continuation || null;
-    renderSearchResults(data.results || [], true);
-    if (!data.results || data.results.length === 0) {
-      searchStatus.textContent = 'No more results.';
-    }
-    btnLoadMore.hidden = !searchContinuation;
-  } catch (error) {
-    showHint(error.message);
-  } finally {
-    btnLoadMore.textContent = 'Load more';
-    if (requestId === searchRequestId) {
-      setSearchBusy(false);
-    }
-  }
+  await runSearch({
+    query: searchQuery,
+    continuation: searchContinuation,
+    append: true,
+    emptyMessage: 'No more results.',
+  });
 }
 
 function describeHealth(health) {

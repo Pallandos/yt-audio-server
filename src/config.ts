@@ -7,6 +7,21 @@ import { isLogLevel, logger, type LogLevel } from './util/logger.js';
 
 export type AudioPreference = 'aac' | 'opus' | 'best';
 
+export const CONFIG_DEFAULTS = {
+  host: '0.0.0.0',
+  port: 26539,
+  poTokenAttempts: 8,
+  youtubeInitAttempts: 3,
+  youtubeInitBackoffMs: 1000,
+  audioPreference: 'aac' as AudioPreference,
+  ffmpegPath: 'ffmpeg',
+  streamCacheTtlMs: 120_000,
+  logLevel: 'info' as LogLevel,
+  upstreamTimeoutMs: 30_000,
+  cacheMaxBytes: 512 * 1024 * 1024,
+  cacheMaxAgeMs: 7 * 24 * 60 * 60 * 1000,
+} as const;
+
 export interface Config {
   host: string;
   port: number;
@@ -16,7 +31,7 @@ export interface Config {
   /** Legacy JSON snapshot path, kept for one-time migration into SQLite. */
   stateFile: string;
   /** Durable SQLite state database path. */
-  stateDbFile?: string;
+  stateDbFile: string;
   cookie?: string;
   cookieFile?: string;
   poToken?: string;
@@ -26,12 +41,12 @@ export interface Config {
   audioPreference: AudioPreference;
   ffmpegPath: string;
   streamCacheTtlMs: number;
-  logLevel?: LogLevel;
-  youtubeInitAttempts?: number;
-  youtubeInitBackoffMs?: number;
-  upstreamTimeoutMs?: number;
-  cacheMaxBytes?: number;
-  cacheMaxAgeMs?: number;
+  logLevel: LogLevel;
+  youtubeInitAttempts: number;
+  youtubeInitBackoffMs: number;
+  upstreamTimeoutMs: number;
+  cacheMaxBytes: number;
+  cacheMaxAgeMs: number;
 }
 
 function boundedInt(fallback: number, min: number, max: number) {
@@ -49,9 +64,9 @@ const envSchema = z.object({
   HOST: z.preprocess((value) => {
     if (typeof value !== 'string') return undefined;
     const trimmed = value.trim();
-    return trimmed || '0.0.0.0';
-  }, z.string().default('0.0.0.0')),
-  PORT: boundedInt(26539, 1, 65535),
+    return trimmed || CONFIG_DEFAULTS.host;
+  }, z.string().default(CONFIG_DEFAULTS.host)),
+  PORT: boundedInt(CONFIG_DEFAULTS.port, 1, 65535),
   AUTH_TOKEN: z.preprocess(
     (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
     z.string().optional(),
@@ -81,27 +96,38 @@ const envSchema = z.object({
     if (value === undefined || value === '') return false;
     return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
   }, z.boolean()),
-  PO_TOKEN_ATTEMPTS: boundedInt(8, 1, 30),
-  YT_INIT_ATTEMPTS: boundedInt(3, 1, 10),
-  YT_INIT_BACKOFF_MS: boundedInt(1000, 0, 30_000),
+  PO_TOKEN_ATTEMPTS: boundedInt(CONFIG_DEFAULTS.poTokenAttempts, 1, 30),
+  YT_INIT_ATTEMPTS: boundedInt(CONFIG_DEFAULTS.youtubeInitAttempts, 1, 10),
+  YT_INIT_BACKOFF_MS: boundedInt(CONFIG_DEFAULTS.youtubeInitBackoffMs, 0, 30_000),
   AUDIO_PREFERENCE: z.preprocess((value) => {
     const normalized = typeof value === 'string' ? value.toLowerCase() : '';
     if (normalized === 'opus' || normalized === 'webm') return 'opus';
     if (normalized === 'best' || normalized === 'any') return 'best';
-    return 'aac';
+    return CONFIG_DEFAULTS.audioPreference;
   }, z.enum(['aac', 'opus', 'best'])),
   FFMPEG_PATH: z.preprocess(
-    (value) => (typeof value === 'string' && value.trim() ? value.trim() : 'ffmpeg'),
+    (value) =>
+      typeof value === 'string' && value.trim()
+        ? value.trim()
+        : CONFIG_DEFAULTS.ffmpegPath,
     z.string(),
   ),
-  STREAM_CACHE_TTL_MS: boundedInt(120_000, 0, 3_600_000),
-  UPSTREAM_TIMEOUT_MS: boundedInt(30_000, 1000, 300_000),
-  CACHE_MAX_BYTES: boundedInt(512 * 1024 * 1024, 1024 * 1024, 100 * 1024 * 1024 * 1024),
-  CACHE_MAX_AGE_MS: boundedInt(7 * 24 * 60 * 60 * 1000, 0, 365 * 24 * 60 * 60 * 1000),
+  STREAM_CACHE_TTL_MS: boundedInt(CONFIG_DEFAULTS.streamCacheTtlMs, 0, 3_600_000),
+  UPSTREAM_TIMEOUT_MS: boundedInt(CONFIG_DEFAULTS.upstreamTimeoutMs, 1000, 300_000),
+  CACHE_MAX_BYTES: boundedInt(
+    CONFIG_DEFAULTS.cacheMaxBytes,
+    1024 * 1024,
+    100 * 1024 * 1024 * 1024,
+  ),
+  CACHE_MAX_AGE_MS: boundedInt(
+    CONFIG_DEFAULTS.cacheMaxAgeMs,
+    0,
+    365 * 24 * 60 * 60 * 1000,
+  ),
   LOG_LEVEL: z.preprocess((value) => {
     const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
     return isLogLevel(normalized) ? normalized : undefined;
-  }, z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info')),
+  }, z.enum(['debug', 'info', 'warn', 'error', 'silent']).default(CONFIG_DEFAULTS.logLevel)),
 });
 
 export function loadDotEnv(): void {
@@ -143,7 +169,7 @@ export function loadConfig(
     visitorData: parsed.YT_VISITOR_DATA,
     disablePoToken: parsed.YT_DISABLE_PO_TOKEN,
     poTokenAttempts: parsed.PO_TOKEN_ATTEMPTS,
-    audioPreference: parsed.AUDIO_PREFERENCE as AudioPreference,
+    audioPreference: parsed.AUDIO_PREFERENCE,
     ffmpegPath: parsed.FFMPEG_PATH,
     streamCacheTtlMs: parsed.STREAM_CACHE_TTL_MS,
     logLevel: parsed.LOG_LEVEL,
@@ -155,7 +181,7 @@ export function loadConfig(
   };
 }
 
-export interface ParsedCookieFileResult {
+export interface CookieParseResult {
   header?: string;
   count: number;
   expiredSkipped: number;
@@ -166,11 +192,7 @@ export interface ParsedCookieFileResult {
  * cookie-header text and Netscape cookies.txt exports are accepted. Expired
  * Netscape cookies are skipped; HttpOnly-prefixed lines are preserved.
  */
-export function readCookieHeader(config: Config): string | undefined {
-  return parseCookieSource(config).header;
-}
-
-export function parseCookieSource(config: Config): ParsedCookieFileResult {
+export function parseCookieSource(config: Config): CookieParseResult {
   let raw = config.cookie;
   if (!raw && config.cookieFile) {
     try {
@@ -188,7 +210,7 @@ export function parseCookieSource(config: Config): ParsedCookieFileResult {
   return parseCookieText(raw);
 }
 
-export function parseCookieText(raw: string): ParsedCookieFileResult {
+export function parseCookieText(raw: string): CookieParseResult {
   const lines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())

@@ -1,26 +1,27 @@
 import type { Hono } from 'hono';
+import type { ZodType } from 'zod';
 
 import { AppError, errorMessage } from '../errors.js';
 import type { AppContext } from '../context.js';
 import type { Track } from '../player/types.js';
-import { isValidVideoId } from '../player/session.js';
 import { getTrackInfo, searchTracksPage } from '../youtube/search.js';
 import {
   addQueueBodySchema,
   formatZodError,
   indexParamSchema,
+  isValidVideoId,
   jsonObjectSchema,
   moveQueueBodySchema,
-  parseTrackInput,
   playBodySchema,
   searchQuerySchema,
+  trackSchema,
 } from '../validation.js';
 
 import { isAuthorized } from './auth.js';
+import { buildHealthPayload } from './health.js';
 import { jsonResponse } from './response.js';
 
 const startedAt = Date.now();
-const SERVICE_VERSION = '0.1.0';
 
 type JsonObject = Record<string, unknown>;
 
@@ -31,25 +32,48 @@ function statePayload(ctx: AppContext) {
   };
 }
 
-async function readJsonValue(request: Request): Promise<unknown> {
+function parseWithSchema<T>(
+  schema: ZodType<T>,
+  value: unknown,
+  code: string,
+  customMessage?: string,
+): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new AppError(400, customMessage ?? formatZodError(parsed.error), code);
+  }
+  return parsed.data;
+}
+
+function parseJsonObjectText(text: string): JsonObject {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
+  }
+  return parseWithSchema(
+    jsonObjectSchema,
+    body,
+    'BAD_JSON',
+    'Request body must be a JSON object',
+  );
+}
+
+async function readJsonObject(request: Request): Promise<JsonObject> {
   const text = await request.text();
   if (!text.trim()) {
     throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
   }
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
-  }
+  return parseJsonObjectText(text);
 }
 
-async function readJsonObject(request: Request): Promise<JsonObject> {
-  const body = await readJsonValue(request);
-  const parsed = jsonObjectSchema.safeParse(body);
-  if (!parsed.success) {
-    throw new AppError(400, 'Request body must be a JSON object', 'BAD_JSON');
-  }
-  return parsed.data;
+async function readOptionalJsonObject(
+  request: Request,
+): Promise<JsonObject | null> {
+  const text = await request.text();
+  if (!text.trim()) return null;
+  return parseJsonObjectText(text);
 }
 
 async function requireYt(ctx: AppContext) {
@@ -96,26 +120,17 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   app.get('/api/health', async () => {
     const youtube = ctx.youtube.status();
     const ffmpeg = await ctx.ffmpegAvailable();
-    const ready = youtube.state === 'ready';
-    return jsonResponse({
-      ok: true,
-      service: 'yt-audio-server',
-      version: SERVICE_VERSION,
-      authEnabled: Boolean(ctx.config.authToken),
-      youtube,
-      ffmpeg,
-      stream: { audioPreference: ctx.config.audioPreference },
-      current: ctx.session.getCurrentTrack() ?? null,
-      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
-      readiness: {
-        ready,
-        checks: {
-          youtube: youtube.state === 'ready' ? 'ok' : 'degraded',
-          ffmpeg: ffmpeg ? 'ok' : 'optional-missing',
-          state: 'ok',
-        },
-      },
-    });
+    return jsonResponse(
+      buildHealthPayload({
+        youtube,
+        ffmpeg,
+        authEnabled: Boolean(ctx.config.authToken),
+        audioPreference: ctx.config.audioPreference,
+        state: ctx.session.getState(),
+        currentTrack: ctx.session.getCurrentTrack() ?? null,
+        startedAt,
+      }),
+    );
   });
 
   app.get('/api/state', (c) => jsonResponse(statePayload(ctx)));
@@ -123,40 +138,38 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   app.get('/api/queue', (c) => jsonResponse(statePayload(ctx)));
 
   app.get('/api/search', async (c) => {
-    const parsed = searchQuerySchema.safeParse({
-      q: c.req.query('q') ?? '',
-      continuation: c.req.query('continuation') || undefined,
-      limit: c.req.query('limit') || undefined,
-    });
-    if (!parsed.success) {
-      throw new AppError(400, formatZodError(parsed.error), 'BAD_QUERY');
-    }
+    const parsed = parseWithSchema(
+      searchQuerySchema,
+      {
+        q: c.req.query('q') ?? '',
+        continuation: c.req.query('continuation') || undefined,
+        limit: c.req.query('limit') || undefined,
+      },
+      'BAD_QUERY',
+    );
     const yt = await requireYt(ctx);
-    const { results, continuation } = await searchTracksPage(yt, parsed.data.q, {
-      continuation: parsed.data.continuation,
-      limit: parsed.data.limit,
+    const { results, continuation } = await searchTracksPage(yt, parsed.q, {
+      continuation: parsed.continuation,
+      limit: parsed.limit,
     });
     return jsonResponse({ results, ...(continuation ? { continuation } : {}) });
   });
 
   app.post('/api/queue', async (c) => {
-    const rawBody = await readJsonObject(c.req.raw);
-    const parsed = addQueueBodySchema.safeParse(rawBody);
-    if (!parsed.success) {
-      throw new AppError(400, formatZodError(parsed.error), 'BAD_TRACK');
-    }
-    const body = parsed.data;
+    const body = parseWithSchema(
+      addQueueBodySchema,
+      await readJsonObject(c.req.raw),
+      'BAD_TRACK',
+    );
 
-    let track: Track | null = null;
+    let track: Track;
     if (body.track !== undefined) {
-      track = parseTrackInput(body.track);
-      if (!track) {
-        throw new AppError(
-          400,
-          'Provide a valid track object or videoId',
-          'BAD_TRACK',
-        );
-      }
+      track = parseWithSchema(
+        trackSchema,
+        body.track,
+        'BAD_TRACK',
+        'Provide a valid track object or videoId',
+      );
     } else if (isValidVideoId(body.videoId)) {
       const yt = await requireYt(ctx);
       track = await getTrackInfo(yt, body.videoId);
@@ -173,13 +186,13 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   });
 
   app.post('/api/queue/move', async (c) => {
-    const rawBody = await readJsonObject(c.req.raw);
-    const parsed = moveQueueBodySchema.safeParse(rawBody);
-    if (!parsed.success) {
-      throw new AppError(400, formatZodError(parsed.error), 'BAD_INDEX');
-    }
+    const body = parseWithSchema(
+      moveQueueBodySchema,
+      await readJsonObject(c.req.raw),
+      'BAD_INDEX',
+    );
     try {
-      ctx.session.move(parsed.data.from, parsed.data.to);
+      ctx.session.move(body.from, body.to);
     } catch (error) {
       handleRangeError(error);
     }
@@ -192,12 +205,14 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   });
 
   app.delete('/api/queue/:index', (c) => {
-    const parsed = indexParamSchema.safeParse(c.req.param('index'));
-    if (!parsed.success) {
-      throw new AppError(400, 'index must be a non-negative integer', 'BAD_INDEX');
-    }
+    const index = parseWithSchema(
+      indexParamSchema,
+      c.req.param('index'),
+      'BAD_INDEX',
+      'index must be a non-negative integer',
+    );
     try {
-      ctx.session.removeAt(parsed.data);
+      ctx.session.removeAt(index);
     } catch (error) {
       handleRangeError(error);
     }
@@ -205,25 +220,12 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
   });
 
   app.post('/api/player/play', async (c) => {
-    const rawText = await c.req.text();
-    if (rawText.trim()) {
-      let body: unknown;
-      try {
-        body = JSON.parse(rawText);
-      } catch {
-        throw new AppError(400, 'Request body must be valid JSON', 'BAD_JSON');
-      }
-      const objectBody = jsonObjectSchema.safeParse(body);
-      if (!objectBody.success) {
-        throw new AppError(400, 'Request body must be a JSON object', 'BAD_JSON');
-      }
-      const parsed = playBodySchema.safeParse(objectBody.data);
-      if (!parsed.success) {
-        throw new AppError(400, formatZodError(parsed.error), 'BAD_INDEX');
-      }
-      if (parsed.data.index !== undefined) {
+    const body = await readOptionalJsonObject(c.req.raw);
+    if (body !== null) {
+      const parsed = parseWithSchema(playBodySchema, body, 'BAD_INDEX');
+      if (parsed.index !== undefined) {
         try {
-          ctx.session.select(parsed.data.index, true);
+          ctx.session.select(parsed.index, true);
         } catch (error) {
           handleRangeError(error);
         }

@@ -185,7 +185,9 @@ docker compose logs -f yt-audio
   `AUTH_TOKEN` is set), so healthchecks work with auth enabled.
 - To use a cookie file inside the container, mount it read-only (for example
   `./cookies.txt:/run/secrets/cookies.txt:ro`) and set
-  `YT_COOKIE_FILE=/run/secrets/cookies.txt` in `.env`.
+  `YT_COOKIE_FILE=/run/secrets/cookies.txt` in `.env`. `.dockerignore` excludes
+  `cookies.txt`, `cookies.*`, and `*.cookies` from the build context so cookie
+  files are not copied into image layers.
 
 ### Reverse proxy / TLS
 
