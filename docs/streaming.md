@@ -88,6 +88,11 @@ This mirrors the evaluator used by the Pear Desktop downloader plugin.
   chars), calls `yt.music.search(query, { type: 'song' })`, and falls back to
   `{ type: 'video' }` if no songs are returned. Results are normalized to
   `Track` items and capped at 25. Failures become `502 YT_SEARCH_FAILED`.
+  Initial queries are cached briefly per runtime/limit with shared in-flight
+  requests (`SEARCH_CACHE_TTL_MS`, bounded entries); search metadata is reused
+  for queue insertion via `src/youtube/metadata.ts` when still valid. Search
+  requests accept an abort signal so cancelled client requests stop waiting and
+  are not cached from an aborted caller.
 - `mapSearchItem` accepts a valid 11-character `id` and non-empty title,
   derives artists from `artists`, `authors`, or `author`, defaults artists to
   `['Unknown artist']`, picks the widest thumbnail, reads `album?.name`, and
@@ -123,14 +128,22 @@ logic:
 `StreamService` (`src/youtube/stream.ts`):
 
 - `resolve(videoId, force?)` reuses a cached `ResolvedAudio` while
-  `now - resolvedAt < STREAM_CACHE_TTL_MS` (unless `force`).
+  `now - resolvedAt < STREAM_CACHE_TTL_MS` (unless `force`). The cache is a
+  bounded LRU (`STREAM_CACHE_MAX_ENTRIES`) with periodic expired-entry cleanup.
 - It calls `yt.music.getInfo(videoId)`. A non-OK `playability_status` returns
   `422 TRACK_NOT_PLAYABLE` with the status and reason.
 - Formats are collected from `streaming_data.formats` and
   `streaming_data.adaptive_formats`, then passed to `selectAudioFormat`.
-- The per-video playback PoToken is assigned to `yt.session.player` before
-  `format.decipher(yt.session.player)`. Decipher failures return
+- The per-video playback PoToken mint runs concurrently with track info because
+  the two are independent. The token is assigned to a scoped
+  `yt.session.player` before `format.decipher(...)`. Decipher failures return
   `502 DECIPHER_FAILED`.
+- `stream_prepare` logs `infoMs`, `tokenMs`, `decipherMs` and `totalMs`;
+  `stream_upstream`, `stream_length_probe` and `stream_open` add request-level
+  timing and `X-Audio-Mode: direct|transcode` identifies stream mode. Preparing
+  the next queue item (`StreamService.prepare`) resolves only metadata and the
+  stream URL, never fetches audio bytes, and is cancelled when the queue or
+  playback state changes while active.
 - The resolved record stores `videoId`, `sourceUrl`, `mimeType`, `itag`,
   `bitrate`, `contentLength`, `requiresTranscode`, `resolvedAt`, and the
   client `userAgent` (falling back to a Chrome 130 desktop UA).
@@ -182,6 +195,11 @@ ffmpeg -hide_banner -loglevel error -i <input> -vn -c:a libmp3lame -q:a 4 -f mp3
    `200`/`206` according to the parsed Range, `Content-Range` for partial
    responses, and `416` for invalid ranges.
 
-The full transcode completes before the first byte is served. ffmpeg must be
-installed and support `libmp3lame`; a missing binary or non-zero exit maps to
-`502 TRANSCODE_FAILED` (or the ffmpeg start error).
+Progressive transcoding streams once ffmpeg emits its first bytes; if
+progressive output fails before the first byte, the service falls back to the
+full download-and-transcode path. ffmpeg must be installed and support
+`libmp3lame`; a missing binary or non-zero exit maps to `502 TRANSCODE_FAILED`
+(or the ffmpeg start error). Client disconnects cancel progressive jobs,
+kill ffmpeg, abort the upstream source and remove temp files. Full transcode
+jobs are shared across duplicate waiters and abort only when the last waiter
+disconnects (or on shutdown), cleaning temp input/output files.

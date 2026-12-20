@@ -22,6 +22,8 @@ export function testConfig(partial: Partial<Config> = {}): Config {
     audioPreference: CONFIG_DEFAULTS.audioPreference,
     ffmpegPath: CONFIG_DEFAULTS.ffmpegPath,
     streamCacheTtlMs: 1000,
+    streamCacheMaxEntries: CONFIG_DEFAULTS.streamCacheMaxEntries,
+    searchCacheTtlMs: CONFIG_DEFAULTS.searchCacheTtlMs,
     logLevel: CONFIG_DEFAULTS.logLevel,
     youtubeInitAttempts: 1,
     youtubeInitBackoffMs: 0,

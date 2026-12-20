@@ -42,6 +42,7 @@ const bannerTitle = $('bannerTitle');
 const bannerMessage = $('bannerMessage');
 const tokenForm = $('tokenForm');
 const tokenInput = $('tokenInput');
+const btnRetry = $('btnRetry');
 
 let appState = {
   queue: [],
@@ -55,11 +56,15 @@ let suppressTimer = null;
 let authRequired = false;
 let offline = false;
 let isSeeking = false;
+let loadingWatchTimer = null;
+let loadingWatchVideoId = null;
+let streamAttempt = 0;
 
 let searchContinuation = null;
 let searchQuery = '';
 let searchLoading = false;
 let searchRequestId = 0;
+let searchAbortController = null;
 let searchResultCount = 0;
 
 let eventSource = null;
@@ -140,7 +145,10 @@ async function api(path, options = {}) {
         ...(options.headers || {}),
       },
     });
-  } catch {
+  } catch (error) {
+    if (options.signal?.aborted || (error && error.name === 'AbortError')) {
+      throw new ApiError('Request cancelled', { code: 'ABORTED' });
+    }
     setOffline(true);
     throw new ApiError(
       'Server unreachable. Check that the server is running and reachable.',
@@ -193,6 +201,176 @@ function el(tag, className, text) {
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = text;
   return node;
+}
+
+function sizedThumbnail(url, displayPx) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    const dpr = window.devicePixelRatio || 1;
+    const px = Math.min(1280, Math.max(48, Math.ceil(displayPx * dpr)));
+    if (parsed.hostname.endsWith('googleusercontent.com')) {
+      const base = parsed.pathname
+        .replace(/=w\d+-h\d+.*$/i, '')
+        .replace(/=s\d+.*$/i, '');
+      parsed.pathname = `${base}=w${px}-h${px}-l90-rj`;
+      return parsed.toString();
+    }
+    if (
+      /(^|\.)ytimg\.com$/i.test(parsed.hostname) ||
+      /(^|\.)youtube\.com$/i.test(parsed.hostname)
+    ) {
+      const file = px <= 160 ? 'mqdefault.jpg' : 'hqdefault.jpg';
+      parsed.pathname = parsed.pathname.replace(/\/[^/]+$/, `/${file}`);
+      return parsed.toString();
+    }
+  } catch {
+    // Keep unknown thumbnail hosts untouched.
+  }
+  return url;
+}
+
+function stateWithQueue(state, queue, currentIndex, isPlaying) {
+  const index =
+    queue.length === 0
+      ? -1
+      : Math.min(Math.max(currentIndex, 0), queue.length - 1);
+  return {
+    ...state,
+    queue,
+    currentIndex: index,
+    isPlaying: index < 0 ? false : Boolean(isPlaying),
+    currentTrack: index >= 0 ? queue[index] || null : null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function normalizeClientTrack(track) {
+  const artists = Array.isArray(track.artists)
+    ? track.artists
+        .map((artist) => String(artist || '').trim())
+        .filter(Boolean)
+        .slice(0, 20)
+    : [];
+  return {
+    videoId: String(track.videoId || ''),
+    title: String(track.title || '').trim().slice(0, 500),
+    artists: artists.length > 0 ? artists : ['Unknown artist'],
+    album:
+      typeof track.album === 'string' && track.album.trim()
+        ? track.album.trim().slice(0, 500)
+        : null,
+    duration: Number.isFinite(Number(track.duration))
+      ? Math.max(0, Math.round(Number(track.duration)))
+      : 0,
+    thumbnail:
+      typeof track.thumbnail === 'string' && track.thumbnail.startsWith('http')
+        ? track.thumbnail
+        : null,
+  };
+}
+
+function optimisticAdd(state, track, playNext = false) {
+  const queue = state.queue.slice();
+  let insertAt = queue.length;
+  if (playNext && state.currentIndex >= 0) insertAt = state.currentIndex + 1;
+  queue.splice(insertAt, 0, track);
+  const currentIndex = state.queue.length === 0 ? 0 : state.currentIndex;
+  return stateWithQueue(state, queue, currentIndex, state.isPlaying);
+}
+
+function optimisticRemove(state, index) {
+  if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) {
+    return state;
+  }
+  const queue = state.queue.slice();
+  queue.splice(index, 1);
+  let currentIndex = state.currentIndex;
+  let isPlaying = state.isPlaying;
+  if (queue.length === 0) {
+    currentIndex = -1;
+    isPlaying = false;
+  } else if (index < currentIndex) {
+    currentIndex -= 1;
+  } else if (index === currentIndex) {
+    currentIndex = Math.min(currentIndex, queue.length - 1);
+    isPlaying = false;
+  }
+  return stateWithQueue(state, queue, currentIndex, isPlaying);
+}
+
+function optimisticMove(state, from, to) {
+  const length = state.queue.length;
+  if (
+    !Number.isInteger(from) ||
+    !Number.isInteger(to) ||
+    from < 0 ||
+    from >= length ||
+    to < 0 ||
+    to >= length ||
+    from === to
+  ) {
+    return state;
+  }
+  const queue = state.queue.slice();
+  const currentTrack = queue[state.currentIndex];
+  const [item] = queue.splice(from, 1);
+  queue.splice(to, 0, item);
+  let currentIndex = state.currentIndex;
+  if (currentTrack) {
+    const movedCurrentIndex = queue.indexOf(currentTrack);
+    if (movedCurrentIndex >= 0) currentIndex = movedCurrentIndex;
+  }
+  return stateWithQueue(state, queue, currentIndex, state.isPlaying);
+}
+
+function optimisticSelect(state, index, playing = true) {
+  if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) {
+    return state;
+  }
+  return stateWithQueue(state, state.queue, index, playing);
+}
+
+function optimisticSetPlaying(state, playing) {
+  return stateWithQueue(
+    state,
+    state.queue,
+    state.currentIndex,
+    state.queue.length === 0 ? false : playing,
+  );
+}
+
+function optimisticNext(state) {
+  if (state.queue.length === 0) return state;
+  if (state.currentIndex < state.queue.length - 1) {
+    return stateWithQueue(state, state.queue, state.currentIndex + 1, true);
+  }
+  return stateWithQueue(state, state.queue, state.currentIndex, false);
+}
+
+function optimisticPrevious(state) {
+  if (state.queue.length === 0) return state;
+  if (state.currentIndex > 0) {
+    return stateWithQueue(state, state.queue, state.currentIndex - 1, true);
+  }
+  return state;
+}
+
+function optimisticClear(state) {
+  return stateWithQueue(state, [], -1, false);
+}
+
+async function commitOptimistic(optimisticState, request, previous = appState) {
+  handleState(optimisticState);
+  try {
+    const state = await request();
+    handleState(state);
+    return state;
+  } catch (error) {
+    handleState(previous);
+    if (error.code !== 'ABORTED') showHint(error.message);
+    return null;
+  }
 }
 
 function currentTrack() {
@@ -257,19 +435,76 @@ function setSuppressed(ms = 300) {
   }, ms);
 }
 
+function clearLoadingWatch() {
+  if (loadingWatchTimer) {
+    clearTimeout(loadingWatchTimer);
+    loadingWatchTimer = null;
+  }
+  loadingWatchVideoId = null;
+}
+
+function startLoadingWatch(videoId) {
+  clearLoadingWatch();
+  loadingWatchVideoId = videoId;
+  loadingWatchTimer = setTimeout(() => {
+    loadingWatchTimer = null;
+    if (loadedVideoId !== loadingWatchVideoId) return;
+    if (audio.readyState >= 3 || (!audio.paused && !audio.ended)) return;
+    setPlayerStatus(
+      'Preparing audio… (conversion may be required)',
+      'loading',
+    );
+    btnRetry.hidden = false;
+    showHint(
+      'Still preparing audio. Tracks that need conversion can take a while — use Retry audio if it stalls.',
+    );
+  }, 4000);
+}
+
+function reloadCurrentAudio() {
+  const track = currentTrack();
+  if (!track || !loadedVideoId) return;
+  clearLoadingWatch();
+  btnRetry.hidden = true;
+  showHint('');
+  streamAttempt += 1;
+  resetSeekUi(track);
+  setPlayerStatus('Loading…', 'loading');
+  audio.src = withToken(
+    `/api/stream/${loadedVideoId}?retry=${streamAttempt}`,
+  );
+  audio.load();
+  startLoadingWatch(loadedVideoId);
+  if (appState.isPlaying) {
+    setSuppressed(500);
+    audio.play().catch(() => {
+      setPlayerStatus('Paused', 'paused');
+      showHint(
+        'Browser blocked autoplay. Tap the audio controls or Play to start.',
+      );
+    });
+  }
+}
+
 function applyStateToAudio(state) {
   const track = state.currentTrack;
 
   if (track) {
     if (loadedVideoId !== track.videoId) {
+      clearLoadingWatch();
+      btnRetry.hidden = true;
+      streamAttempt = 0;
       setSuppressed(800);
       loadedVideoId = track.videoId;
       resetSeekUi(track);
       setPlayerStatus('Loading…', 'loading');
       audio.src = withToken(`/api/stream/${track.videoId}`);
       audio.load();
+      startLoadingWatch(track.videoId);
     }
   } else if (loadedVideoId !== null) {
+    clearLoadingWatch();
+    btnRetry.hidden = true;
     setSuppressed(300);
     loadedVideoId = null;
     audio.removeAttribute('src');
@@ -308,8 +543,13 @@ function renderNowPlaying(state) {
     currentTitle.textContent = track.title;
     currentArtists.textContent = (track.artists || []).join(', ');
     currentAlbum.textContent = track.album || '';
-    if (track.thumbnail) {
-      currentThumb.src = track.thumbnail;
+    const nowThumbSrc = track.thumbnail
+      ? sizedThumbnail(track.thumbnail, 96)
+      : '';
+    if (nowThumbSrc) {
+      if (currentThumb.getAttribute('src') !== nowThumbSrc) {
+        currentThumb.src = nowThumbSrc;
+      }
       currentThumb.hidden = false;
       artPlaceholder.hidden = true;
     } else {
@@ -327,83 +567,178 @@ function renderNowPlaying(state) {
   updateSeekUi();
 }
 
+function createQueueRow() {
+  const li = el('li', 'queue-item');
+  const refs = {};
+  refs.index = el('span', 'queue-index');
+  li.appendChild(refs.index);
+
+  refs.info = el('div', 'queue-info');
+  const titleButton = el('button', 'queue-title-button');
+  titleButton.type = 'button';
+  titleButton.title = 'Play this track';
+  refs.title = el('div', 'queue-title');
+  titleButton.appendChild(refs.title);
+  titleButton.addEventListener('click', () => {
+    const index = Number(li.dataset.index);
+    if (Number.isInteger(index) && index >= 0) void playIndex(index);
+  });
+  refs.info.appendChild(titleButton);
+  refs.sub = el('div', 'queue-sub');
+  refs.info.appendChild(refs.sub);
+  li.appendChild(refs.info);
+
+  const actions = el('div', 'queue-actions');
+
+  refs.moveUp = el('button', 'btn small ghost icon', '↑');
+  refs.moveUp.type = 'button';
+  refs.moveUp.title = 'Move up';
+  refs.moveUp.addEventListener('click', () => {
+    const index = Number(li.dataset.index);
+    if (Number.isInteger(index) && index > 0) void moveTrack(index, index - 1);
+  });
+  actions.appendChild(refs.moveUp);
+
+  refs.moveDown = el('button', 'btn small ghost icon', '↓');
+  refs.moveDown.type = 'button';
+  refs.moveDown.title = 'Move down';
+  refs.moveDown.addEventListener('click', () => {
+    const index = Number(li.dataset.index);
+    if (Number.isInteger(index) && index >= 0) {
+      void moveTrack(index, index + 1);
+    }
+  });
+  actions.appendChild(refs.moveDown);
+
+  refs.remove = el('button', 'btn small danger', 'Remove');
+  refs.remove.type = 'button';
+  refs.remove.addEventListener('click', () => {
+    const index = Number(li.dataset.index);
+    if (Number.isInteger(index) && index >= 0) void removeTrack(index);
+  });
+  actions.appendChild(refs.remove);
+  li.appendChild(actions);
+
+  li._queueRefs = refs;
+  return li;
+}
+
+function updateQueueRow(li, track, index, isCurrent, queueLength) {
+  const refs = li._queueRefs;
+  if (li.dataset.index !== String(index)) li.dataset.index = String(index);
+
+  const indexText = String(index + 1);
+  if (refs.index.textContent !== indexText) refs.index.textContent = indexText;
+
+  const title = track.title || '';
+  if (refs.title.textContent !== title) refs.title.textContent = title;
+
+  const subText = [
+    trackMetaText(track),
+    formatDuration(track.duration),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  if (refs.sub.textContent !== subText) refs.sub.textContent = subText;
+
+  if (li.classList.contains('current') !== isCurrent) {
+    li.classList.toggle('current', isCurrent);
+  }
+
+  refs.moveUp.disabled = index === 0;
+  refs.moveDown.disabled = index === queueLength - 1;
+  const upLabel = `Move ${title} up`;
+  if (refs.moveUp.getAttribute('aria-label') !== upLabel) {
+    refs.moveUp.setAttribute('aria-label', upLabel);
+  }
+  const downLabel = `Move ${title} down`;
+  if (refs.moveDown.getAttribute('aria-label') !== downLabel) {
+    refs.moveDown.setAttribute('aria-label', downLabel);
+  }
+  const removeLabel = `Remove ${title}`;
+  if (refs.remove.getAttribute('aria-label') !== removeLabel) {
+    refs.remove.setAttribute('aria-label', removeLabel);
+  }
+
+  const thumbSrc = track.thumbnail
+    ? sizedThumbnail(track.thumbnail, 44)
+    : '';
+  if (thumbSrc) {
+    if (!refs.thumb) {
+      const img = el('img', 'queue-thumb');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.alt = '';
+      img.width = 44;
+      img.height = 44;
+      li.insertBefore(img, refs.info);
+      refs.thumb = img;
+    }
+    if (refs.thumb.getAttribute('src') !== thumbSrc) {
+      refs.thumb.src = thumbSrc;
+    }
+  } else if (refs.thumb) {
+    refs.thumb.remove();
+    refs.thumb = null;
+  }
+}
+
 function renderQueue(state) {
-  queueList.replaceChildren();
   queueCount.textContent = String(state.queue.length);
 
   if (state.queue.length === 0) {
-    queueList.appendChild(
-      el('li', 'empty', 'Queue is empty. Search for a song to add it.'),
-    );
+    const first = queueList.firstElementChild;
+    if (
+      queueList.children.length !== 1 ||
+      !first ||
+      !first.classList.contains('empty')
+    ) {
+      queueList.replaceChildren(
+        el('li', 'empty', 'Queue is empty. Search for a song to add it.'),
+      );
+    }
     return;
   }
 
-  state.queue.forEach((track, index) => {
-    const li = el(
-      'li',
-      `queue-item${index === state.currentIndex ? ' current' : ''}`,
-    );
-    li.appendChild(el('span', 'queue-index', String(index + 1)));
-
-    if (track.thumbnail) {
-      const img = el('img', 'queue-thumb');
-      img.loading = 'lazy';
-      img.alt = '';
-      img.src = track.thumbnail;
-      li.appendChild(img);
+  const existing = new Map();
+  for (const child of Array.from(queueList.children)) {
+    if (
+      child.classList.contains('queue-item') &&
+      child.dataset.queueKey
+    ) {
+      existing.set(child.dataset.queueKey, child);
     }
+  }
 
-    const info = el('div', 'queue-info');
-    const titleButton = el('button', 'queue-title-button');
-    titleButton.type = 'button';
-    titleButton.title = 'Play this track';
-    titleButton.appendChild(el('div', 'queue-title', track.title));
-    titleButton.addEventListener('click', () => {
-      void playIndex(index);
-    });
-    info.appendChild(titleButton);
+  const occurrences = new Map();
+  const desired = [];
+  for (let index = 0; index < state.queue.length; index += 1) {
+    const track = state.queue[index];
+    const occurrence = occurrences.get(track.videoId) || 0;
+    occurrences.set(track.videoId, occurrence + 1);
+    const key = `${track.videoId}#${occurrence}`;
+    let li = existing.get(key);
+    if (li) existing.delete(key);
+    else li = createQueueRow();
+    if (li.dataset.queueKey !== key) li.dataset.queueKey = key;
+    updateQueueRow(
+      li,
+      track,
+      index,
+      index === state.currentIndex,
+      state.queue.length,
+    );
+    desired.push(li);
+  }
 
-    const subText = [
-      trackMetaText(track),
-      formatDuration(track.duration),
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    info.appendChild(el('div', 'queue-sub', subText));
-    li.appendChild(info);
-
-    const actions = el('div', 'queue-actions');
-
-    const moveUp = el('button', 'btn small ghost icon', '↑');
-    moveUp.type = 'button';
-    moveUp.title = 'Move up';
-    moveUp.setAttribute('aria-label', `Move ${track.title} up`);
-    moveUp.disabled = index === 0;
-    moveUp.addEventListener('click', () => {
-      void moveTrack(index, index - 1);
-    });
-    actions.appendChild(moveUp);
-
-    const moveDown = el('button', 'btn small ghost icon', '↓');
-    moveDown.type = 'button';
-    moveDown.title = 'Move down';
-    moveDown.setAttribute('aria-label', `Move ${track.title} down`);
-    moveDown.disabled = index === state.queue.length - 1;
-    moveDown.addEventListener('click', () => {
-      void moveTrack(index, index + 1);
-    });
-    actions.appendChild(moveDown);
-
-    const remove = el('button', 'btn small danger', 'Remove');
-    remove.type = 'button';
-    remove.addEventListener('click', () => {
-      void removeTrack(index);
-    });
-    actions.appendChild(remove);
-    li.appendChild(actions);
-
-    queueList.appendChild(li);
-  });
+  for (let index = 0; index < desired.length; index += 1) {
+    const li = desired[index];
+    const current = queueList.children[index];
+    if (current !== li) queueList.insertBefore(li, current || null);
+  }
+  while (queueList.children.length > desired.length) {
+    queueList.lastElementChild.remove();
+  }
 }
 
 function handleState(state) {
@@ -428,44 +763,53 @@ async function refreshState() {
 }
 
 async function playIndex(index) {
-  try {
-    showHint('');
-    const state = await api('/api/player/play', {
-      method: 'POST',
-      body: JSON.stringify({ index }),
-    });
-    handleState(state);
-  } catch (error) {
-    showHint(error.message);
-  }
+  showHint('');
+  await commitOptimistic(
+    optimisticSelect(appState, index, true),
+    () =>
+      api('/api/player/play', {
+        method: 'POST',
+        body: JSON.stringify({ index }),
+      }),
+  );
 }
 
 async function removeTrack(index) {
-  try {
-    showHint('');
-    const state = await api(`/api/queue/${index}`, { method: 'DELETE' });
-    handleState(state);
-  } catch (error) {
-    showHint(error.message);
-  }
+  showHint('');
+  await commitOptimistic(
+    optimisticRemove(appState, index),
+    () => api(`/api/queue/${index}`, { method: 'DELETE' }),
+  );
 }
 
 async function moveTrack(from, to) {
-  try {
-    showHint('');
-    const state = await api('/api/queue/move', {
-      method: 'POST',
-      body: JSON.stringify({ from, to }),
-    });
-    handleState(state);
-  } catch (error) {
-    showHint(error.message);
-  }
+  showHint('');
+  await commitOptimistic(
+    optimisticMove(appState, from, to),
+    () =>
+      api('/api/queue/move', {
+        method: 'POST',
+        body: JSON.stringify({ from, to }),
+      }),
+  );
 }
 
 async function addTrack(track, playNow) {
+  showHint('');
+  const previous = appState;
+  const clientTrack = normalizeClientTrack(track);
+  let optimistic = optimisticAdd(previous, clientTrack, false);
+  if (playNow) {
+    let playIndexValue = -1;
+    for (let index = 0; index < optimistic.queue.length; index += 1) {
+      if (optimistic.queue[index] === clientTrack) playIndexValue = index;
+    }
+    if (playIndexValue >= 0) {
+      optimistic = optimisticSelect(optimistic, playIndexValue, true);
+    }
+  }
+  handleState(optimistic);
   try {
-    showHint('');
     let state = await api('/api/queue', {
       method: 'POST',
       body: JSON.stringify({ track }),
@@ -475,14 +819,21 @@ async function addTrack(track, playNow) {
         .map((item) => item.videoId)
         .lastIndexOf(track.videoId);
       if (index >= 0) {
-        state = await api('/api/player/play', {
-          method: 'POST',
-          body: JSON.stringify({ index }),
-        });
+        try {
+          state = await api('/api/player/play', {
+            method: 'POST',
+            body: JSON.stringify({ index }),
+          });
+        } catch (error) {
+          handleState(state);
+          showHint(error.message);
+          return;
+        }
       }
     }
     handleState(state);
   } catch (error) {
+    handleState(previous);
     showHint(error.message);
   }
 }
@@ -492,8 +843,11 @@ function buildResultItem(track) {
   if (track.thumbnail) {
     const img = el('img');
     img.loading = 'lazy';
+    img.decoding = 'async';
     img.alt = '';
-    img.src = track.thumbnail;
+    img.width = 44;
+    img.height = 44;
+    img.src = sizedThumbnail(track.thumbnail, 44);
     item.appendChild(img);
   } else {
     const placeholder = el('div', 'art-placeholder', '♪');
@@ -564,6 +918,17 @@ function setSearchBusy(busy) {
 
 async function runSearch({ query, continuation = null, append = false, emptyMessage }) {
   const isNewSearch = !append;
+  if (isNewSearch) {
+    if (searchAbortController) {
+      try {
+        searchAbortController.abort();
+      } catch {
+        // ignore already aborted requests
+      }
+    }
+    searchAbortController = new AbortController();
+  }
+  const controller = searchAbortController;
   const requestId = isNewSearch ? ++searchRequestId : searchRequestId;
   if (isNewSearch) {
     searchQuery = query;
@@ -581,7 +946,9 @@ async function runSearch({ query, continuation = null, append = false, emptyMess
     showHint('');
     const params = new URLSearchParams({ q: query });
     if (continuation) params.set('continuation', continuation);
-    const data = await api(`/api/search?${params.toString()}`);
+    const data = await api(`/api/search?${params.toString()}`, {
+      signal: controller?.signal,
+    });
     if (requestId !== searchRequestId) return;
     searchContinuation = data.continuation || null;
     renderSearchResults(data.results || [], append);
@@ -590,7 +957,7 @@ async function runSearch({ query, continuation = null, append = false, emptyMess
     }
     btnLoadMore.hidden = !searchContinuation;
   } catch (error) {
-    if (requestId !== searchRequestId) return;
+    if (requestId !== searchRequestId || error.code === 'ABORTED') return;
     if (append) {
       showHint(error.message);
     } else {
@@ -758,42 +1125,47 @@ function initPolling() {
   }, 10_000);
 }
 
-btnToggle.addEventListener('click', async () => {
-  try {
-    showHint('');
-    const path = appState.isPlaying ? '/api/player/pause' : '/api/player/play';
-    const state = await api(path, { method: 'POST' });
-    handleState(state);
-  } catch (error) {
-    showHint(error.message);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  void refreshHealth();
+  if (!authRequired) {
+    void refreshState();
+    ensureEvents();
   }
+});
+
+btnToggle.addEventListener('click', async () => {
+  showHint('');
+  const path = appState.isPlaying ? '/api/player/pause' : '/api/player/play';
+  await commitOptimistic(
+    optimisticSetPlaying(appState, !appState.isPlaying),
+    () => api(path, { method: 'POST' }),
+  );
 });
 
 btnNext.addEventListener('click', async () => {
-  try {
-    showHint('');
-    handleState(await api('/api/player/next', { method: 'POST' }));
-  } catch (error) {
-    showHint(error.message);
-  }
+  showHint('');
+  await commitOptimistic(optimisticNext(appState), () =>
+    api('/api/player/next', { method: 'POST' }),
+  );
 });
 
 btnPrev.addEventListener('click', async () => {
-  try {
-    showHint('');
-    handleState(await api('/api/player/previous', { method: 'POST' }));
-  } catch (error) {
-    showHint(error.message);
-  }
+  showHint('');
+  await commitOptimistic(optimisticPrevious(appState), () =>
+    api('/api/player/previous', { method: 'POST' }),
+  );
 });
 
 btnClear.addEventListener('click', async () => {
-  try {
-    showHint('');
-    handleState(await api('/api/queue/clear', { method: 'POST' }));
-  } catch (error) {
-    showHint(error.message);
-  }
+  showHint('');
+  await commitOptimistic(optimisticClear(appState), () =>
+    api('/api/queue/clear', { method: 'POST' }),
+  );
+});
+
+btnRetry.addEventListener('click', () => {
+  reloadCurrentAudio();
 });
 
 searchForm.addEventListener('submit', doSearch);
@@ -858,12 +1230,18 @@ audio.addEventListener('stalled', () => {
 });
 
 audio.addEventListener('canplay', () => {
+  clearLoadingWatch();
+  btnRetry.hidden = true;
+  if (hint.textContent.startsWith('Still preparing audio')) showHint('');
   updateSeekUi();
   if (!audio.paused) setPlayerStatus('Playing', 'playing');
   else if (appState.isPlaying) setPlayerStatus('Ready', 'ready');
 });
 
 audio.addEventListener('playing', () => {
+  clearLoadingWatch();
+  btnRetry.hidden = true;
+  if (hint.textContent.startsWith('Still preparing audio')) showHint('');
   updateSeekUi();
   setPlayerStatus('Playing', 'playing');
 });
@@ -903,10 +1281,12 @@ audio.addEventListener('ended', () => {
 
 audio.addEventListener('error', () => {
   if (!audio.src) return;
+  clearLoadingWatch();
   const code = audio.error ? ` (code ${audio.error.code})` : '';
   setPlayerStatus('Playback error', 'error');
+  btnRetry.hidden = !currentTrack();
   showHint(
-    `Audio playback failed${code}. Check server logs/health. If AUTH_TOKEN is set, reopen this page with a valid token.`,
+    `Audio playback failed${code}. Use Retry audio or check server logs/health. If AUTH_TOKEN is set, reopen this page with a valid token.`,
   );
   void refreshHealth();
 });
@@ -931,5 +1311,6 @@ async function init() {
 
 void init();
 setInterval(() => {
+  if (document.hidden) return;
   void refreshHealth();
 }, 15_000);

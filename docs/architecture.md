@@ -73,13 +73,15 @@ src/
   errors.ts                 AppError with HTTP status/code + errorMessage
   player/
     types.ts                Track / PlayerState / PersistedState types
-    session.ts              queue state, JSON persistence, change events
+    session.ts              queue state, SQLite persistence, change events
+    prefetch.ts             bounded next-track preparation/cancellation
   youtube/
     client.ts               Innertube runtime, YouTubeService, per-video tokens
     po-token.ts             BotGuard po-token minter + youtubei.js eval shim
-    search.ts               search, track normalization, track info
+    search.ts               search cache/continuations, track normalization/info
+    metadata.ts             per-runtime bounded metadata reuse cache
     formats.ts              pure audio format selection logic
-    stream.ts               resolve/proxy/ffmpeg fallback, Range, caching
+    stream.ts               resolve/proxy/ffmpeg fallback, Range, timing/caches
   http/
     server.ts               Hono app, static web files, serve()
     routes.ts               REST + SSE + stream endpoints
@@ -87,8 +89,13 @@ src/
     range.ts                pure single-Range parser
     response.ts             JSON response helper
   web/                      index.html, app.js, style.css
-  util/ffmpeg.ts            ffmpeg availability check
-tests/                      node:test unit tests
+  util/
+    bounded-cache.ts        LRU+TTL cache used for bounded in-memory maps
+    cache.ts                transcoded disk cache eviction
+    ffmpeg.ts               ffmpeg availability check
+tests/                      node:test correctness unit tests
+perf/                       opt-in benchmark workloads, baseline snapshots and
+                            compare/paired measurement scripts (outside CI)
 ```
 
 The runtime dependencies are `hono` and `@hono/node-server` for HTTP,
@@ -127,5 +134,7 @@ and `ffmpegAvailable` to the HTTP layer.
   state but each `<audio>` element plays independently.
 - **Audio-only output.** Video bytes are never sent to clients; combined
   formats are only used as input to the ffmpeg fallback.
-- **No database.** Queue persistence is a JSON snapshot and the stream cache is
-  an in-memory map plus an on-disk MP3 cache for transcodes.
+- **SQLite state, disk transcode cache.** Queue persistence uses
+  `DATA_DIR/state.sqlite` (migrating a legacy `state.json` once), and the
+  stream cache is a bounded in-memory LRU/TTL map plus an on-disk MP3 cache
+  for transcodes.

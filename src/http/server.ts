@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 import { serve, type ServerType } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -9,6 +10,7 @@ import { HTTPException } from 'hono/http-exception';
 
 import type { AppContext } from '../context.js';
 import { AppError } from '../errors.js';
+import { attachNextTrackPrefetch } from '../player/prefetch.js';
 import { logger } from '../util/logger.js';
 
 import { jsonResponse } from './response.js';
@@ -27,26 +29,149 @@ export function resolveWebDir(): string {
   );
 }
 
-function serveStaticFile(
-  filePath: string,
+interface StaticAsset {
+  contentType: string;
+  body: Buffer;
+  hash: string;
+  etag: string;
+  gzip?: Buffer;
+}
+
+function assetHash(body: Buffer): string {
+  return createHash('sha256').update(body).digest('base64url').slice(0, 16);
+}
+
+function loadAsset(
+  webDir: string,
+  fileName: string,
   contentType: string,
-): Response | null {
+): StaticAsset | null {
   try {
-    const body = readFileSync(filePath, 'utf8');
-    return new Response(body, {
-      headers: {
-        'Content-Type': contentType,
-        'Cache-Control': 'no-cache',
-      },
-    });
+    const body = readFileSync(join(webDir, fileName));
+    const hash = assetHash(body);
+    return {
+      contentType,
+      body,
+      hash,
+      etag: `"${hash}"`,
+    };
   } catch {
     return null;
   }
 }
 
+function versionedIndexHtml(
+  html: string,
+  appHash: string | null,
+  styleHash: string | null,
+): string {
+  let output = html;
+  if (styleHash) {
+    output = output.replace(
+      /href="\/style\.css(?:\?[^"]*)?"/g,
+      `href="/style.css?v=${styleHash}"`,
+    );
+  }
+  if (appHash) {
+    output = output.replace(
+      /src="\/app\.js(?:\?[^"]*)?"/g,
+      `src="/app.js?v=${appHash}"`,
+    );
+  }
+  return output;
+}
+
+function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  return header
+    .split(',')
+    .map((part) => part.trim())
+    .some((candidate) => {
+      if (candidate === '*') return true;
+      const normalized = candidate.startsWith('W/')
+        ? candidate.slice(2)
+        : candidate;
+      return normalized === etag;
+    });
+}
+
+function serveAsset(
+  request: Request,
+  asset: StaticAsset,
+  options: { versioned: boolean },
+): Response {
+  const cacheControl = options.versioned
+    ? 'public, max-age=31536000, immutable'
+    : 'no-cache';
+  const headers = new Headers({
+    'Cache-Control': cacheControl,
+    ETag: asset.etag,
+    Vary: 'Accept-Encoding',
+  });
+
+  if (etagMatches(request.headers.get('if-none-match'), asset.etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  headers.set('Content-Type', asset.contentType);
+  const acceptEncoding = request.headers.get('accept-encoding') ?? '';
+  let body: Buffer | Uint8Array = asset.body;
+  if (/\bgzip\b/i.test(acceptEncoding)) {
+    asset.gzip ??= gzipSync(asset.body);
+    body = asset.gzip;
+    headers.set('Content-Encoding', 'gzip');
+  }
+  headers.set('Content-Length', String(body.byteLength));
+
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(new Uint8Array(body), { status: 200, headers });
+}
+
 export function createApp(ctx: AppContext): Hono {
   const app = new Hono();
   const webDir = resolveWebDir();
+  const appAsset = loadAsset(
+    webDir,
+    'app.js',
+    'text/javascript; charset=utf-8',
+  );
+  const styleAsset = loadAsset(webDir, 'style.css', 'text/css; charset=utf-8');
+  const rawIndex = (() => {
+    try {
+      return readFileSync(join(webDir, 'index.html'), 'utf8');
+    } catch {
+      return null;
+    }
+  })();
+  const indexAsset = rawIndex
+    ? (() => {
+        const body = Buffer.from(
+          versionedIndexHtml(
+            rawIndex,
+            appAsset?.hash ?? null,
+            styleAsset?.hash ?? null,
+          ),
+          'utf8',
+        );
+        const hash = assetHash(body);
+        return {
+          contentType: 'text/html; charset=utf-8',
+          body,
+          hash,
+          etag: `"${hash}"`,
+        } satisfies StaticAsset;
+      })()
+    : null;
+
+  if (
+    typeof (ctx.stream as { prepare?: unknown } | undefined)?.prepare ===
+    'function'
+  ) {
+    const prefetch = attachNextTrackPrefetch(ctx.session, ctx.stream);
+    ctx.shutdown?.register(prefetch.dispose);
+  }
 
   app.use('*', async (c, next) => {
     const startedAt = performance.now();
@@ -112,30 +237,25 @@ export function createApp(ctx: AppContext): Hono {
     );
   });
 
-  app.get('/', () => {
-    return (
-      serveStaticFile(
-        join(webDir, 'index.html'),
-        'text/html; charset=utf-8',
-      ) ??
-      new Response('Web UI not found', { status: 500 })
-    );
+  app.get('/', (c) => {
+    if (!indexAsset) {
+      return new Response('Web UI not found', { status: 500 });
+    }
+    return serveAsset(c.req.raw, indexAsset, { versioned: false });
   });
 
-  app.get('/app.js', () => {
-    return (
-      serveStaticFile(
-        join(webDir, 'app.js'),
-        'text/javascript; charset=utf-8',
-      ) ?? new Response('Not found', { status: 404 })
-    );
+  app.get('/app.js', (c) => {
+    if (!appAsset) return new Response('Not found', { status: 404 });
+    return serveAsset(c.req.raw, appAsset, {
+      versioned: c.req.query('v') === appAsset.hash,
+    });
   });
 
-  app.get('/style.css', () => {
-    return (
-      serveStaticFile(join(webDir, 'style.css'), 'text/css; charset=utf-8') ??
-      new Response('Not found', { status: 404 })
-    );
+  app.get('/style.css', (c) => {
+    if (!styleAsset) return new Response('Not found', { status: 404 });
+    return serveAsset(c.req.raw, styleAsset, {
+      versioned: c.req.query('v') === styleAsset.hash,
+    });
   });
 
   app.get('/favicon.ico', (c) => c.body(null, 204));

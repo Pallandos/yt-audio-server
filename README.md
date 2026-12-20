@@ -61,4 +61,5 @@ npm run start:prod
 - [Setup and configuration](docs/setup.md)
 - [API reference](docs/api.md)
 - [Architecture](docs/architecture.md)
+- [Performance](docs/performance.md) — opt-in benchmarks and baselines under `perf/`
 - [Security and operations](docs/operations.md)

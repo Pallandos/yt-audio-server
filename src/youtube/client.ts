@@ -149,9 +149,16 @@ export class YouTubeService {
     { token: string; mintedAt: number }
   >();
   readonly #tokenInFlight = new Map<string, Promise<string>>();
+  readonly #maintenanceTimer: NodeJS.Timeout;
 
   constructor(config: Config) {
     this.#config = config;
+    this.#maintenanceTimer = setInterval(() => {
+      if (this.#status.state === 'ready' || this.#status.state === 'error') {
+        this.#pruneVideoTokens(Date.now());
+      }
+    }, 60_000);
+    this.#maintenanceTimer.unref?.();
   }
 
   #start(): Promise<YouTubeRuntime> {
@@ -326,6 +333,7 @@ export class YouTubeService {
   }
 
   dispose(): void {
+    clearInterval(this.#maintenanceTimer);
     disposePoTokenGlobals();
     this.#videoTokens.clear();
     this.#tokenInFlight.clear();

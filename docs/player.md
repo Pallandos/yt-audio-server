@@ -47,17 +47,19 @@ after a server restart.
 
 ### Loading and persistence
 
-- On construction, `DATA_DIR/state.json` is loaded if it exists.
+- On construction, `DATA_DIR/state.sqlite` is opened (creating schema/meta
+  tables); a legacy `DATA_DIR/state.json` is migrated once and renamed
+  `.migrated`. Corrupt databases are quarantined and recreated.
 - The queue is filtered to entries that have a valid 11-character `videoId`, a
   string `title`, an array `artists`, and a numeric `duration`.
 - `currentIndex` is clamped into the valid range (`-1` for an empty queue).
 - `isPlaying` is always set to `false` on load.
-- A missing file or invalid queue shape leaves the default empty state.
-  Unreadable/corrupt JSON logs a warning and starts empty.
-- Every mutation writes `{ queue, currentIndex }` to a temporary
-  `<stateFile>.tmp` and renames it over `state.json` (creating parent
-  directories as needed). Persistence errors are logged, not thrown.
+- Every mutation persists queue rows and the state row in one SQLite
+  transaction; persistence errors are logged, not thrown.
 - `updatedAt` is refreshed on every change (load also sets it to now).
+- Attached client prefetch (`src/player/prefetch.ts`) listens to `change` and
+  prepares only the next track while `isPlaying` is true; queue/playback
+  changes cancel the pending preparation.
 
 ### Operations
 
@@ -99,5 +101,5 @@ cancel. See [API](api.md#events-sse) for the wire format.
 ## Concurrency note
 
 All state mutation is synchronous within the Node.js event loop. There is no
-locking or multi-process coordination; the JSON file is the only persistence
-and is designed for a single server process.
+locking or multi-process coordination; the SQLite database is the only
+persistence and is designed for a single server process.

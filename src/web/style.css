@@ -435,6 +435,7 @@ audio {
 .queue-thumb {
   width: 44px;
   height: 44px;
+  aspect-ratio: 1;
   border-radius: 7px;
   object-fit: cover;
   flex: 0 0 auto;

@@ -16,6 +16,8 @@ export const CONFIG_DEFAULTS = {
   audioPreference: 'aac' as AudioPreference,
   ffmpegPath: 'ffmpeg',
   streamCacheTtlMs: 120_000,
+  streamCacheMaxEntries: 500,
+  searchCacheTtlMs: 60_000,
   logLevel: 'info' as LogLevel,
   upstreamTimeoutMs: 30_000,
   cacheMaxBytes: 512 * 1024 * 1024,
@@ -41,6 +43,8 @@ export interface Config {
   audioPreference: AudioPreference;
   ffmpegPath: string;
   streamCacheTtlMs: number;
+  streamCacheMaxEntries: number;
+  searchCacheTtlMs: number;
   logLevel: LogLevel;
   youtubeInitAttempts: number;
   youtubeInitBackoffMs: number;
@@ -113,6 +117,16 @@ const envSchema = z.object({
     z.string(),
   ),
   STREAM_CACHE_TTL_MS: boundedInt(CONFIG_DEFAULTS.streamCacheTtlMs, 0, 3_600_000),
+  STREAM_CACHE_MAX_ENTRIES: boundedInt(
+    CONFIG_DEFAULTS.streamCacheMaxEntries,
+    1,
+    100_000,
+  ),
+  SEARCH_CACHE_TTL_MS: boundedInt(
+    CONFIG_DEFAULTS.searchCacheTtlMs,
+    0,
+    3_600_000,
+  ),
   UPSTREAM_TIMEOUT_MS: boundedInt(CONFIG_DEFAULTS.upstreamTimeoutMs, 1000, 300_000),
   CACHE_MAX_BYTES: boundedInt(
     CONFIG_DEFAULTS.cacheMaxBytes,
@@ -172,6 +186,8 @@ export function loadConfig(
     audioPreference: parsed.AUDIO_PREFERENCE,
     ffmpegPath: parsed.FFMPEG_PATH,
     streamCacheTtlMs: parsed.STREAM_CACHE_TTL_MS,
+    streamCacheMaxEntries: parsed.STREAM_CACHE_MAX_ENTRIES,
+    searchCacheTtlMs: parsed.SEARCH_CACHE_TTL_MS,
     logLevel: parsed.LOG_LEVEL,
     youtubeInitAttempts: parsed.YT_INIT_ATTEMPTS,
     youtubeInitBackoffMs: parsed.YT_INIT_BACKOFF_MS,
@@ -289,6 +305,8 @@ export function describeConfig(config: Config) {
     audioPreference: config.audioPreference,
     ffmpegPath: config.ffmpegPath,
     streamCacheTtlMs: config.streamCacheTtlMs,
+    streamCacheMaxEntries: config.streamCacheMaxEntries,
+    searchCacheTtlMs: config.searchCacheTtlMs,
     logLevel: config.logLevel,
     cacheMaxBytes: config.cacheMaxBytes,
     cacheMaxAgeMs: config.cacheMaxAgeMs,
