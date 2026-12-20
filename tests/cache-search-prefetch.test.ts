@@ -2,17 +2,17 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import test from 'node:test';
 
-import { attachNextTrackPrefetch } from '../../src/player/prefetch.js';
-import { SessionStore } from '../../src/player/session.js';
-import type { Track } from '../../src/player/types.js';
-import { BoundedTtlCache } from '../../src/util/bounded-cache.js';
+import { attachNextTrackPrefetch } from '../src/player/prefetch.js';
+import { SessionStore } from '../src/player/session.js';
+import type { Track } from '../src/player/types.js';
+import { BoundedTtlCache } from '../src/util/bounded-cache.js';
 import {
   clearSearchContinuations,
   getTrackInfo,
   searchTracksPage,
-} from '../../src/youtube/search.js';
-import { testConfig } from '../../tests/test-config.js';
-import { createStreamFixture, startUpstream, waitFor } from './helpers.js';
+} from '../src/youtube/search.js';
+import { testConfig } from './test-config.js';
+import { createStreamFixture, startUpstream, waitFor } from './stream-test-helpers.js';
 
 function track(id: string, title = id): Track {
   return {

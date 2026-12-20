@@ -10,10 +10,10 @@ import {
 } from 'node:http';
 import type { Socket } from 'node:net';
 
-import type { Config } from '../../src/config.js';
-import type { YouTubeService } from '../../src/youtube/client.js';
-import { StreamService } from '../../src/youtube/stream.js';
-import { testConfig } from '../../tests/test-config.js';
+import type { Config } from '../src/config.js';
+import type { YouTubeService } from '../src/youtube/client.js';
+import { StreamService } from '../src/youtube/stream.js';
+import { testConfig } from './test-config.js';
 
 export interface UpstreamRecord {
   url: string;

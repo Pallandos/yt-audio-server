@@ -94,8 +94,8 @@ src/
     cache.ts                transcoded disk cache eviction
     ffmpeg.ts               ffmpeg availability check
 tests/                      node:test correctness unit tests
-perf/                       opt-in performance checks and live scenario/paired
-                            measurement scripts (outside CI)
+perf/                       opt-in benchmark workloads, baseline snapshots and
+                            compare/paired measurement scripts (outside CI)
 ```
 
 The runtime dependencies are `hono` and `@hono/node-server` for HTTP,

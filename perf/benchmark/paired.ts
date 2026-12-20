@@ -22,15 +22,15 @@ import {
   type OperationRecord,
 } from './lib.js';
 import {
-  listeningWorkload,
+  controlsWorkload,
   startupWorkload,
   type WorkloadContext,
-} from './scenarios.js';
+} from './workloads.js';
 
 interface SingleRun {
   label: 'baseline' | 'candidate';
   dir: string;
-  scenario: string;
+  workload: string;
   metrics: Record<string, number | null>;
   operations: OperationRecord[];
   operationSummary: Record<
@@ -53,7 +53,7 @@ async function runSingle(
   label: 'baseline' | 'candidate',
   dir: string,
   options: {
-    scenario: string;
+    workload: string;
     query: string;
     videoId?: string;
     videoIds?: string[];
@@ -87,13 +87,13 @@ async function runSingle(
       recorder,
       log: () => undefined,
     };
-    if (options.scenario === 'startup') {
+    if (options.workload === 'startup') {
       await startupWorkload(ctx);
-    } else if (options.scenario === 'listening') {
-      await listeningWorkload(ctx);
+    } else if (options.workload === 'controls') {
+      await controlsWorkload(ctx);
     } else {
       throw new Error(
-        `Unsupported paired scenario "${options.scenario}". Use startup or listening.`,
+        `Unsupported paired workload "${options.workload}". Use startup or controls.`,
       );
     }
     sampler.sample();
@@ -146,7 +146,7 @@ async function runSingle(
     return {
       label,
       dir,
-      scenario: options.scenario,
+      workload: options.workload,
       metrics,
       operations: recorder.operations,
       operationSummary,
@@ -260,10 +260,10 @@ directories need their dependencies installed and real YouTube access.
 Options:
   --baseline-dir <path>         Baseline checkout (required; e.g. a git worktree)
   --candidate-dir <path>        Candidate checkout (default: current directory)
-  --scenario startup|listening  Workload to pair (default: startup)
+  --workload startup|controls   Workload to pair (default: startup)
   --query "artist song"         Search query (default: "Daft Punk Veridis Quo")
   --video-id <id>               Force a video id for single-track flows
-  --video-ids a,b,c             Force tracks for listening scenario
+  --video-ids a,b,c             Force tracks for controls workload
   --runs <n>                    Paired runs (default: 5; runs alternate order)
   --token <token>               AUTH_TOKEN (defaults to $AUTH_TOKEN)
   --samples-interval-ms <ms>    Process sample interval (default: 1000)
@@ -285,9 +285,11 @@ async function main(): Promise<void> {
     throw new Error('--baseline-dir is required');
   }
   const candidateDir = stringArg(args, 'candidate-dir', process.cwd())!;
-  const scenario = stringArg(args, 'scenario', 'startup')!;
-  if (!['startup', 'listening'].includes(scenario)) {
-    throw new Error(`Unsupported paired scenario "${scenario}".`);
+  const requestedWorkload = stringArg(args, 'workload') ?? stringArg(args, 'scenario', 'startup')!;
+  const workload =
+    requestedWorkload === 'listening' ? 'controls' : requestedWorkload;
+  if (!['startup', 'controls'].includes(workload)) {
+    throw new Error(`Unsupported paired workload "${requestedWorkload}". Use startup or controls.`);
   }
   const query = stringArg(args, 'query', 'Daft Punk Veridis Quo')!;
   const videoId = stringArg(args, 'video-id');
@@ -321,7 +323,7 @@ async function main(): Promise<void> {
         const dir = label === 'baseline' ? baselineDir : candidateDir;
         log(`Run ${runIndex + 1}/${runs}: ${label} (${dir})...`);
         const result = await runSingle(label, dir, {
-          scenario,
+          workload,
           query,
           videoId,
           videoIds,
@@ -367,9 +369,9 @@ async function main(): Promise<void> {
   const rssComparison = comparisons.find(
     (comparison) => comparison.metric === 'resource:rssMaxMiB',
   );
-  const guardrailWarnings: string[] = [];
+  const observations: string[] = [];
   if (errors.candidate > errors.baseline) {
-    guardrailWarnings.push(
+    observations.push(
       `candidate had more failed operations (${errors.candidate}) than baseline (${errors.baseline})`,
     );
   }
@@ -380,12 +382,12 @@ async function main(): Promise<void> {
     rssComparison.baselineMedian > 0 &&
     rssComparison.candidateMedian > rssComparison.baselineMedian * 1.25
   ) {
-    guardrailWarnings.push(
+    observations.push(
       `candidate peak/median RSS grew materially (${rssComparison.candidateMedian} MiB vs ${rssComparison.baselineMedian} MiB)`,
     );
   }
   if (errors.baseline > 0 || errors.candidate > 0) {
-    guardrailWarnings.push(
+    observations.push(
       'one or more live runs had failed operations; timing comparison may be incomplete',
     );
   }
@@ -395,13 +397,13 @@ async function main(): Promise<void> {
     generatedAt,
     host: hostInfo(),
     args: sanitizeArgs(args),
-    scenario,
+    workload,
     orderLog,
     runs: pairedRuns,
     comparisons,
-    guardrails: {
+    observations: {
       errors,
-      warnings: guardrailWarnings,
+      warnings: observations,
     },
     git: {
       baseline: gitInfo(baselineDir),
@@ -417,7 +419,7 @@ async function main(): Promise<void> {
       join(
         'perf',
         'results',
-        `${generatedAt.replace(/[:.]/g, '-')}-paired-${scenario}.json`,
+        `${generatedAt.replace(/[:.]/g, '-')}-paired-${workload}.json`,
       );
     writtenPath = writeResult(outPath, result);
   }
@@ -427,7 +429,7 @@ async function main(): Promise<void> {
   } else {
     const fmt = (value: number | string | null, width: number) =>
       (value === null ? 'n/a' : String(value)).padStart(width);
-    console.log(`Paired scenario: ${scenario} (runs=${runs}, orders: ${orderLog.join('; ')})`);
+    console.log(`Paired workload: ${workload} (runs=${runs}, orders: ${orderLog.join('; ')})`);
     console.log(
       [
         'Metric'.padEnd(32),
@@ -469,9 +471,9 @@ async function main(): Promise<void> {
         ].join(' '),
       );
     }
-    if (guardrailWarnings.length > 0) {
-      console.log('Guardrail warnings:');
-      for (const warning of guardrailWarnings) console.log(`  - ${warning}`);
+    if (observations.length > 0) {
+      console.log('Observations:');
+      for (const observation of observations) console.log(`  - ${observation}`);
     }
     if (writtenPath) console.log(`Wrote ${writtenPath}`);
   }

@@ -27,7 +27,7 @@ function makeState(count = QUEUE_SIZE) {
 test('queue updates reuse rows, images and handlers instead of rebuilding the DOM', async (t) => {
   const window = new Window({ url: 'http://localhost/' });
   const html = readFileSync(
-    new URL('../../src/web/index.html', import.meta.url),
+    new URL('../src/web/index.html', import.meta.url),
     'utf8',
   ).replace(/<script[^>]*src="\/app\.js"[^>]*><\/script>/, '');
   window.document.write(html);
@@ -103,7 +103,7 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
   (window as unknown as { clearInterval: unknown }).clearInterval = () => undefined;
 
   window.eval(
-    readFileSync(new URL('../../src/web/app.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../src/web/app.js', import.meta.url), 'utf8'),
   );
   try {
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -114,16 +114,16 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
 
     const rowsBefore = Array.from(queueList.children);
     const rowByKey = new Map(
-      rowsBefore.map((row) => [(row as HTMLElement).dataset.queueKey!, row]),
+      rowsBefore.map((row) => [(row as unknown as HTMLElement).dataset.queueKey!, row]),
     );
     const imageByKey = new Map(
       rowsBefore.map((row) => [
-        (row as HTMLElement).dataset.queueKey!,
+        (row as unknown as HTMLElement).dataset.queueKey!,
         row.querySelector('img')!,
       ]),
     );
     for (const row of rowsBefore) {
-      const key = (row as HTMLElement).dataset.queueKey!;
+      const key = (row as unknown as HTMLElement).dataset.queueKey!;
       const image = row.querySelector('img')!;
       assert.ok(image, `row ${key} should have a thumbnail`);
       assert.match(
@@ -149,11 +149,11 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
     const afterRows = Array.from(queueList.children);
     assert.ok(
       !afterRows.some(
-        (row) => (row as HTMLElement).dataset.queueKey === removedKey,
+        (row) => (row as unknown as HTMLElement).dataset.queueKey === removedKey,
       ),
     );
     const afterByKey = new Map(
-      afterRows.map((row) => [(row as HTMLElement).dataset.queueKey!, row]),
+      afterRows.map((row) => [(row as unknown as HTMLElement).dataset.queueKey!, row]),
     );
     for (const [key, row] of rowByKey) {
       if (key === removedKey) continue;
@@ -175,13 +175,13 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
     const reorderedRows = Array.from(queueList.children);
     assert.equal(reorderedRows.length, QUEUE_SIZE - 1);
     for (const row of afterRows) {
-      if ((row as HTMLElement).dataset.queueKey === removedKey) continue;
+      if ((row as unknown as HTMLElement).dataset.queueKey === removedKey) continue;
       assert.ok(
         reorderedRows.includes(row),
         'reorder should move existing rows rather than recreate them',
       );
     }
-    const firstKey = (reorderedRows[0] as HTMLElement).dataset.queueKey;
+    const firstKey = (reorderedRows[0] as unknown as HTMLElement).dataset.queueKey;
     assert.equal(firstKey, moved!.videoId + '#0');
 
     // Selecting a track only toggles the current class; DOM nodes stay put.

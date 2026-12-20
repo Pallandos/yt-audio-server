@@ -1,46 +1,58 @@
 # Baseline and local use record
 
-This file is the brief local record described in the performance plan. Fill it
-in on the machine that actually runs the server; do not add remote telemetry
-to the service.
+This file is the local record for the benchmark strategy. Fill it in on the
+machine that actually runs the server; do not add remote telemetry.
 
-## Baseline procedure (before changing playback/UI behaviour)
+## Capturing a baseline
 
-1. Build/install dependencies and, if possible, configure real YouTube cookies
-   or a PoToken the same way as production.
-2. Run the deterministic guardrail checks:
-   `npm run perf:checks`.
-3. Record idle resource use on the deployment hardware:
-   `npm run perf:scenario -- --scenario idle --idle-ms 300000`.
-4. Record startup and listening behaviour:
-   `npm run perf:scenario -- --scenario startup --out perf/results/baseline-startup.json`
-   `npm run perf:scenario -- --scenario listening --out perf/results/baseline-listening.json`
-5. Run a long listening session (use a duration that matches real use, for
-   example 30 minutes with a 30 second cycle pause) and record memory/cache/
-   disk growth and any failed/repeated operations.
-6. For each candidate change, run paired trials against a baseline checkout:
-   `npm run perf:paired -- --baseline-dir <baseline-checkout> --runs 5 ...
-     --out perf/results/paired-<change>.json`.
-   Accept a change only when the median improvement exceeds normal run-to-run
-   variation with a consistent direction and guardrails have not worsened.
+1. Configure the server as you actually use it (cookies/PoToken if applicable,
+   audio preference, storage path) and build/install dependencies.
+2. From the repo root, capture a baseline snapshot on the deployment hardware:
+
+```bash
+npm run perf:baseline -- --name <deployment-and-date> --repeats 3 \
+  --query "Daft Punk Veridis Quo" \
+  --idle-ms 60000 --long-session-ms 300000 --long-session-cycle-ms 30000
+```
+
+This writes `perf/baselines/<name>.json` and `perf/baselines/<name>.md`.
+Keep the snapshot (commit it or store it with deployment notes).
+
+3. To measure a later change, run the same workload list with a new output file
+   and compare:
+
+```bash
+npm run perf:benchmark -- --workload all --repeats 3 \
+  --query "Daft Punk Veridis Quo" \
+  --idle-ms 60000 --long-session-ms 300000 --long-session-cycle-ms 30000 \
+  --out perf/results/after-change.json
+npm run perf:compare -- \
+  --baseline perf/baselines/<name>.json \
+  --candidate perf/results/after-change.json \
+  --report perf/results/after-change.md
+```
+
+Remember that live YouTube waits vary; compare close together with
+`npm run perf:paired` when checking a code change, and look at medians plus
+direction consistency rather than one run.
 
 ## Baseline record
 
+- Baseline name/file:
 - Date:
 - Deployment hardware (CPU, RAM, storage, OS, Node):
 - Server commit:
 - YouTube configuration (cookies/PoToken enabled? no secrets):
-- `perf:checks` result:
-- Idle samples (RSS start/end/max, CPU, cache files/bytes):
-- Startup operations (search / add / play / time to first audio):
-- Listening operations (first audio, seek, replay, skip, move, repeated search):
-- Long session samples (duration, RSS start/end/max, cache files/workers):
-- Failed/retried operations and notes on waits/stalls/unclear errors:
-- Normal run-to-run variation observed:
+- Workloads, repeats, query/video IDs and durations:
+- Key timing medians (search, controls, first audio, seek, replay):
+- Idle resources (RSS, CPU, cache files/bytes):
+- Listening/long-session resources (RSS start/end/max, CPU, cache/disk):
+- Error/retry counts and any leftover active jobs after disconnect:
+- Notes on normal run-to-run variation:
 
-## Paired change log
+## Change comparison log
 
-| Change | Baseline commit | Candidate commit | Runs | Key metric median change | Direction consistency | Guardrails | Decision |
+| Change | Baseline file | Candidate file | Runs/repeats | Key timing deltas | Direction consistency | Resource/error observations | Decision |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | | | | | | | | |
 

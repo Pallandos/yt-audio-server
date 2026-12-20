@@ -67,9 +67,9 @@ npm run start:prod
   `[http]` unhandled request errors. Request/stream logs include structured
   `durationMs` timing and `stream_prepare` phase breakdowns (`infoMs`,
   `tokenMs`, `decipherMs`, `totalMs`) without tokens or stream URLs.
-- `npm run perf:checks`, `npm run perf:scenario` and `npm run perf:paired` are
-  opt-in performance checks under `perf/` (outside CI); see
-  [Performance](performance.md).
+- `npm run perf:benchmark`, `npm run perf:baseline`, `npm run perf:compare`
+  and `npm run perf:paired` are opt-in benchmark tools under `perf/` (outside
+  CI); see [Performance](performance.md).
 - `npm run probe` (with optional `"query" videoId` arguments) performs a live
   check of YouTube access, PoToken generation, format selection, and a 1 KB
   upstream Range request. See [Development](development.md).

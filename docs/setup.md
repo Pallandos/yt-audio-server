@@ -49,9 +49,10 @@ UI. `npm run start:prod` runs `node dist/src/index.js`.
 | `npm run typecheck` | TypeScript check with `--noEmit` |
 | `npm test` | Run unit tests (`tsx --test tests/*.test.ts`) |
 | `npm run probe` | Live search/format/Range diagnostic (see [Development](development.md)) |
-| `npm run perf:checks` | Reproducible local performance guardrail checks under `perf/checks/` (not CI) |
-| `npm run perf:scenario` | Opt-in live-YouTube scenario with process/disk sampling |
-| `npm run perf:paired` | Alternating paired baseline vs candidate live comparison |
+| `npm run perf:benchmark` | Opt-in real-YouTube benchmark workload with process/disk sampling (not CI) |
+| `npm run perf:baseline` | Run the full benchmark suite and save a baseline snapshot in `perf/baselines/` |
+| `npm run perf:compare` | Compare a later benchmark run with a saved baseline |
+| `npm run perf:paired` | Alternating paired baseline vs candidate checkout benchmark |
 
 ## Configuration
 

@@ -3,10 +3,10 @@ import { rmSync } from 'node:fs';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 
-import type { AppContext } from '../../src/context.js';
-import { createApp } from '../../src/http/server.js';
-import { SessionStore } from '../../src/player/session.js';
-import { testConfig } from '../../tests/test-config.js';
+import type { AppContext } from '../src/context.js';
+import { createApp } from '../src/http/server.js';
+import { SessionStore } from '../src/player/session.js';
+import { testConfig } from './test-config.js';
 
 function createStaticApp(streamOpen: AppContext['stream']['open']) {
   const config = testConfig();

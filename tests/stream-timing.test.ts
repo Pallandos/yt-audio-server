@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { setLogLevel, setLogSink } from '../../src/util/logger.js';
-import { createStreamFixture, startUpstream } from './helpers.js';
+import { setLogLevel, setLogSink } from '../src/util/logger.js';
+import { createStreamFixture, startUpstream } from './stream-test-helpers.js';
 
 const DATA = Buffer.from('0123456789');
 

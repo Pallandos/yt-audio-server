@@ -25,12 +25,13 @@ npm run build       # tsc + copy src/web to dist/src/web
 
 Node.js 22+ is required.
 
-Performance checks are kept out of `tests/` and CI, in the `perf/` directory:
-`npm run perf:checks` runs deterministic local guardrail checks,
-`npm run perf:scenario` drives live YouTube scenarios against the running
-service, and `npm run perf:paired` compares a baseline checkout with the
-candidate in alternating runs. See [Performance](performance.md) and
-`perf/README.md`.
+Performance benchmarking is kept out of CI in the `perf/` directory:
+`npm run perf:benchmark` measures workloads against real YouTube,
+`npm run perf:baseline` saves a comparable baseline snapshot,
+`npm run perf:compare` compares a later run with a baseline, and
+`npm run perf:paired` compares a baseline checkout with the candidate in
+alternating runs. These are measurement tools without pass/fail performance
+thresholds. See [Performance](performance.md) and `perf/README.md`.
 
 ### Test suite
 
@@ -45,9 +46,10 @@ candidate in alternating runs. See [Performance](performance.md) and
 - Other tests cover cache eviction, SQLite state migration/corruption,
   lifecycle shutdown, config/cookie/log redaction, stream range/refresh/
   transcode behavior and YouTube search/token/error mapping.
-
-Opt-in performance guardrail checks live in `perf/checks/` and are run with
-`npm run perf:checks`; they are intentionally not part of CI.
+- Benchmark-related correctness tests in `tests/` cover stream timing logs,
+  cache/search/prefetch bounds, queue DOM reuse, static asset caching and
+  disconnect/resource cleanup. They remain part of the correctness suite;
+  live performance benchmarking lives in `perf/` and is not part of CI.
 
 ### Live probe
 

@@ -54,6 +54,15 @@ export function numberArg(
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+export function listArg(args: CliArgs, key: string): string[] {
+  const value = args[key];
+  if (typeof value !== 'string') return [];
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 export function booleanArg(
   args: CliArgs,
   key: string,
@@ -870,6 +879,21 @@ export class OperationRecorder {
     }
     return summary;
   }
+}
+
+export function extractServerConfig(
+  logs: LogEntry[],
+): Record<string, unknown> | null {
+  for (const entry of logs) {
+    if (
+      entry.msg === 'Startup diagnostics' &&
+      entry.config &&
+      typeof entry.config === 'object'
+    ) {
+      return entry.config as Record<string, unknown>;
+    }
+  }
+  return null;
 }
 
 export function summarizeServerLogs(logs: LogEntry[]): Record<string, unknown> {

@@ -10,14 +10,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { AppError } from '../../src/errors.js';
+import { AppError } from '../src/errors.js';
 import {
   createSlowFfmpeg,
   createStreamFixture,
   processAlive,
   startUpstream,
   waitFor,
-} from './helpers.js';
+} from './stream-test-helpers.js';
 
 const CHUNK = Buffer.alloc(16 * 1024, 7);
 

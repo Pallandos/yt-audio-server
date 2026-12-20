@@ -1,148 +1,167 @@
-# Performance checks and live measurements
+# Benchmarks and baselines
 
-Every opt-in performance check and live measurement tool lives under `perf/`.
-Correctness tests remain in `tests/`, and CI continues to run only
-`npm run check` (typecheck, unit tests, build). Nothing in `perf/` runs in CI.
+`perf/` is the opt-in benchmark suite for the real audio server. Its purpose is
+to measure the running application against real YouTube and keep a comparable
+baseline, so future changes can be shown to improve or worsen performance.
 
-The rules for this work are in the project plan: measure first, use the real
-service against real YouTube for performance evidence, compare paired runs
-close together with alternating order, and prefer relative improvements over
-absolute latency targets. Resource limits are judged on the deployment
-hardware.
-
-## Layout
+There are **no pass/fail performance thresholds** in this directory. Correctness
+assertions live in `tests/` and CI (`npm run check`); benchmark results are
+measurements, deltas and direction consistency.
 
 ```text
 perf/
   README.md                     this file
-  BASELINE.md                   local baseline/usage record template and notes
-  checks/                       reproducible local guardrail checks (no YouTube)
-    queue-dom.test.ts
-    assets.test.ts
-    timing.test.ts
-    cache-search-prefetch.test.ts
-    stream-resources.test.ts
-    helpers.ts
-  live/
-    lib.ts                      shared statistics, process sampling, server spawn
-    scenarios.ts                live YouTube scenarios against the real service
-    paired.ts                   alternating baseline/candidate comparison runner
-  results/                      generated JSON results (gitignored except .gitkeep)
+  BASELINE.md                   local baseline / real-use record template
+  benchmark/
+    lib.ts                      statistics, process sampling, server spawn, API helpers
+    workloads.ts                real-service workloads (startup, controls, idle, ...)
+    metrics.ts                  metric extraction, summaries and Markdown reports
+    run.ts                      benchmark runner + baseline snapshot saving
+    compare.ts                  baseline vs candidate comparison report
+    paired.ts                   alternating A/B checkout comparison runner
+  baselines/                    saved baseline snapshots (JSON + Markdown)
+  results/                      other generated benchmark/comparison JSON (gitignored)
 ```
 
-## 1. Reproducible local guardrail checks
+## Benchmark workloads
+
+Every workload runs against the real server and real YouTube. The runner spawns
+a fresh server from the chosen checkout with a new temporary `DATA_DIR`, waits
+until `/api/health` reports YouTube ready, drives the API/stream endpoints, and
+samples the server process and cache directory. `--base-url` can attach to an
+already running server for a single workload (without process sampling).
+
+- **`startup`**: search, add the track, play, and request the first audio bytes.
+  Records `search`, `queue_add`, `player_play`, `time_to_first_audio` and
+  `startup_to_first_audio`.
+- **`controls`**: search first/repeated/again, add multiple results, play,
+  seek to the middle, replay, reorder the queue, pause/resume, skip next and
+  request the next track's first audio.
+- **`disconnect`**: prepare and play a track, open the stream, read a first
+  chunk, disconnect, wait, then sample `/api/health` stream stats to see
+  whether active jobs/buffers were released.
+- **`idle`**: sample an idle server's RSS, CPU and cache over a configurable
+  duration.
+- **`long-session`**: run repeated listening cycles (first audio, seek, periodic
+  search, skip/next) for a configurable duration while sampling process
+  resources.
+- **`all`**: runs `startup`, `controls`, `disconnect`, `idle`, `long-session`.
+  Each workload gets a fresh server/data directory.
+
+Recorded measurements include:
+
+- client-observed operation latencies and time to first audio/seek/replay;
+- server preparation breakdown from structured logs (`stream_prepare` phases,
+  upstream response and length probe, stream open);
+- process RSS start/end/max/median, CPU %, disk cache bytes/files, and health
+  stream counters (cache entries, active jobs, upstream bytes fetched vs
+  client bytes sent);
+- error counts and raw per-operation samples.
+
+No remote telemetry is added to the server; all measurement is local.
+
+## Running a benchmark
 
 ```bash
-npm run perf:checks
-# equivalent: tsx --test perf/checks/*.test.ts
+# Quick single workload
+npm run perf:benchmark -- --workload startup
+
+# Repeat workloads (fresh server per repeat) and keep raw results
+npm run perf:benchmark -- --workload startup,controls --repeats 3
 ```
-
-These checks are deterministic and never call YouTube. They verify the local
-behaviour that the performance plan changes, with fixed sizes and no
-wall-clock speed thresholds that would flake across machines:
-
-- `queue-dom.test.ts`: a 300-row queue update (remove + move + selection) reuses
-  the existing row and image DOM nodes, sizes thumbnails to display size, and
-  reports the update duration.
-- `assets.test.ts`: versioned static assets get immutable cache headers,
-  ETag/304 validation and gzip compression; unversioned requests revalidate;
-  audio streaming responses are never recompressed.
-- `timing.test.ts`: `stream_prepare`, `stream_upstream`, `stream_length_probe`
-  and `stream_open` log an attributable timing breakdown; info/playback
-  preparation overlap; tokens and URLs are not logged.
-- `cache-search-prefetch.test.ts`: bounded caches enforce caps and TTL, repeated
-  and concurrent searches share work, search metadata is reused for queue
-  insertion without changing the runtime, next-track preparation runs only
-  while playing, never fetches audio bytes, and cancels on change.
-- `stream-resources.test.ts`: a slow reader stays bounded, disconnecting stops
-  the upstream download, an abandoned full transcode stops and removes temp
-  files, and disconnecting a progressive transcode kills ffmpeg and stops its
-  source.
-
-To keep a copy of the check output for a comparison:
-
-```bash
-npm run perf:checks | tee perf/results/$(date +%s)-checks.tap
-```
-
-## 2. Live scenarios against the real service
-
-```bash
-npm run perf:scenario -- --scenario startup
-npm run perf:scenario -- --scenario listening --runs 1
-npm run perf:scenario -- --scenario idle --idle-ms 60000
-npm run perf:scenario -- --scenario long-session \
-  --long-session-ms 1800000 --long-session-cycle-ms 30000
-```
-
-By default the runner spawns the server from this checkout with a fresh
-temporary `DATA_DIR` and `HOST=127.0.0.1`, waits until `/api/health` reports
-YouTube ready, drives the real REST/stream API (search, queue, play, seek,
-replay, move, next, repeated searches), samples the server process from
-`/proc` (RSS, CPU ticks, cache disk size/files) and writes a JSON result with
-the command arguments, host/Node info and git commit to `perf/results/`.
 
 Useful options:
 
-- `--base-url http://127.0.0.1:26539 --token ...` attaches to an already
-  running server instead of spawning one (no process sampling in that mode).
-- `--server-dir <checkout>` chooses which checkout to spawn.
-- `--data-dir <dir>` keeps the server's data/cache directory for inspection.
-- `--query`, `--video-id`, `--video-ids a,b,c` pin the workload so repeated
-  runs exercise the same searches/tracks when YouTube allows it.
-- `--out <path|->` writes elsewhere or only prints; `--json` prints the full
-  result JSON.
+- `--workload startup|controls|disconnect|idle|long-session|all` or a comma
+  separated list.
+- `--repeats <n>` repeats the workload list with fresh servers.
+- `--query`, `--video-id`, `--video-ids a,b,c` pin the actual YouTube inputs so
+  later runs exercise the same work.
+- `--server-dir <checkout>` benchmarks another checkout than the current one.
+- `--data-dir <path>` keeps each run's data/cache under subdirectories.
 - `--samples-interval-ms`, `--idle-ms`, `--long-session-ms`,
-  `--long-session-cycle-ms`, `--wait-ready-ms` tune duration and sampling.
+  `--long-session-cycle-ms`, `--disconnect-settle-ms`, `--wait-ready-ms`
+  configure durations and sampling.
+- `--out <path|->`, `--report <path>`, `--json` control output files/stdout.
 
-For scenarios that use AUTH_TOKEN, set `AUTH_TOKEN` in the environment or
-pass `--token`; secrets are not written to result JSON. Use a dedicated
-server/data directory because the scenario adds tracks to the queue.
+By default result JSON goes to `perf/results/` with the exact command arguments
+(tokens/cookies redacted), host/Node/CPU/RAM metadata, git commit, server
+configuration and the measured values.
 
-## 3. Paired baseline vs candidate comparison
+## Saving a baseline
 
-Create a baseline checkout (for example a git worktree) with dependencies
-installed, then run alternating paired trials close together:
+A baseline is a benchmark snapshot you keep for future comparison. Save one on
+the deployment hardware once the server is configured as you actually use it
+(cookies/PoToken setup, audio preference, storage):
 
 ```bash
-# in the baseline checkout: npm ci
+npm run perf:baseline -- --name deployment-2026-01 --repeats 3 \
+  --query "Daft Punk Veridis Quo" \
+  --idle-ms 60000 --long-session-ms 300000 --long-session-cycle-ms 30000
+```
+
+`npm run perf:baseline` runs the full workload list (`--workload all`) and
+writes:
+
+- `perf/baselines/<name>.json`: raw benchmark result, metrics, metadata and
+  environment/commit/config;
+- `perf/baselines/<name>.md`: readable summary report (measurements only).
+
+Baseline snapshots are meant to be kept (commit them or store them with your
+deployment notes). `perf/results/` is for intermediate/new runs and is
+gitignored. The name defaults to a timestamp if `--name` is omitted.
+
+## Comparing a later run against a baseline
+
+```bash
+# Save a new measurement run, then compare
+npm run perf:benchmark -- --workload startup,controls --repeats 3 \
+  --out perf/results/after-change.json
+npm run perf:compare -- \
+  --baseline perf/baselines/deployment-2026-01.json \
+  --candidate perf/results/after-change.json \
+  --report perf/results/after-change.md
+```
+
+The comparison reports each metric's baseline/candidate medians, paired deltas,
+percent change, lower/tie/higher repeat counts and direction consistency. No
+automatic verdict is applied; read the deltas alongside run-to-run variation and
+the collected resource/error counters. The comparison JSON goes to
+`perf/results/` unless `--out` is given; `--report` writes a Markdown table.
+
+For checking a code change against a baseline checkout close together in time,
+use the alternating paired runner:
+
+```bash
 npm run perf:paired -- \
   --baseline-dir /path/to/baseline-checkout \
   --candidate-dir /path/to/candidate-checkout \
-  --scenario startup --runs 5
+  --workload startup --runs 5
 ```
 
-The runner alternates order (`baseline -> candidate`, then
-`candidate -> baseline`, ...), launches each checkout with its own temp
-`DATA_DIR`, records per-run operation timings, server preparation/log timings
-and process resource samples, then writes a JSON report with:
+Both checkouts need dependencies installed. The runner alternates order
+(`baseline -> candidate`, then `candidate -> baseline`, ...), uses fresh temp
+`DATA_DIR`s, and reports paired medians, deltas and direction consistency. It
+also notes failed operations and materially higher RSS without applying
+pass/fail thresholds.
 
-- medians for every metric in baseline and candidate,
-- paired deltas, median percent change, count of runs where candidate was
-  better/worse/tied,
-- direction consistency (`consistent/better`, etc.),
-- guardrail warnings (failed operations, materially higher RSS).
+## Local record of real use
 
-The plan's rule for accepting a change: the improvement must be larger than
-normal run-to-run variation with a consistent direction, and guardrails
-(upstream requests, memory, abandoned work, errors) must not worsen. If the
-comparison is inconclusive, leave the code out.
-
-## 4. Local record of real use
-
-Keep short notes in `perf/BASELINE.md` for real single-user sessions on the
-deployment hardware: noticeable waits, stalls, retries, cancelled searches,
-unclear errors, and whether the UI explained failures. No remote telemetry is
-added to the server.
+Keep short dated notes in `perf/BASELINE.md` for real single-user sessions on
+the deployment machine: noticeable waits, stalls, retries, cancelled searches,
+unclear errors, whether the UI explained transcode waits/failures, and the
+baseline/change summaries you compared. Measurements should be taken on the
+machine where the server actually runs.
 
 ## Reproducibility notes
 
-- Local checks use fixed data sizes/payloads and structural assertions, so the
-  same command produces the same pass/fail result on any machine.
-- Live results are stored with the exact command arguments (tokens redacted),
-  host/Node metadata, git commit and server log summary. Live timings depend on
-  YouTube and network conditions, so compare results produced close together
-  with the paired runner rather than absolute numbers from different days.
-- Generated results go to `perf/results/` (JSON files are gitignored; the
-  directory itself is kept with `.gitkeep`). Copy any result you want to keep
-  into notes or a commit deliberately.
+- Workload definitions, fixed query/video-id pins, sampling logic and result
+  schema are code in this directory; baseline snapshots record arguments, host
+  metadata, commit and server configuration.
+- Every spawned workload uses a fresh temporary `DATA_DIR`, except when you
+  explicitly pass `--data-dir`.
+- Live timings vary with YouTube/network conditions: compare runs close together
+  (paired runner) or use repeated benchmark runs and look at medians and
+  direction consistency rather than single absolute numbers.
+- Generated baseline files are stable JSON; keep them with the deployment
+  environment they were measured on.

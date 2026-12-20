@@ -3,5 +3,4 @@ dist/
 data/
 .env
 *.log
-perf/results/*
-!perf/results/.gitkeep
+perf/results/

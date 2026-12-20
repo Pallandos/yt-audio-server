@@ -1,20 +1,31 @@
 # Performance
 
-Performance checks and live measurement tooling live under `perf/` and are
-opt-in; CI runs only correctness checks (`npm run check`). See
-[perf/README.md](../perf/README.md) for the full procedure and
-[perf/BASELINE.md](../perf/BASELINE.md) for the local record template.
+Performance benchmarking lives under `perf/` and is opt-in; CI runs only
+correctness checks (`npm run check`). See [perf/README.md](../perf/README.md)
+for workload details and [perf/BASELINE.md](../perf/BASELINE.md) for the
+baseline/local-use record template.
+
+The goal is measurement, not pass/fail performance thresholds: capture a
+baseline against real YouTube on the deployment hardware, then compare later
+runs or alternating baseline/candidate checkouts to see whether a change
+improves or worsens performance.
 
 ## Commands
 
 ```bash
-npm run perf:checks      # deterministic local guardrail checks, no YouTube
-npm run perf:scenario -- --scenario startup     # live YouTube scenario
+npm run perf:benchmark -- --workload startup         # quick benchmark run
+npm run perf:baseline -- --name deployment-2026-01   # full suite -> perf/baselines/
+npm run perf:compare -- --baseline perf/baselines/deployment-2026-01.json \
+  --candidate perf/results/after-change.json
 npm run perf:paired -- --baseline-dir <checkout> --runs 5
 ```
 
-All generated JSON goes to `perf/results/` (gitignored) with the command
-arguments (secrets redacted), host/Node info and git commit.
+Workloads: `startup`, `controls`, `disconnect`, `idle`, `long-session`, and
+`all`. Each spawned run uses a fresh temporary `DATA_DIR`; result JSON records
+sanitized arguments, host/CPU/RAM/Node metadata, git commit, server
+configuration, operation latencies, server preparation timings, process
+resource samples, cache/disk growth, byte counters and errors. Baseline
+snapshots are saved as JSON plus a Markdown report under `perf/baselines/`.
 
 ## Instrumentation
 
@@ -31,9 +42,8 @@ The server logs structured timings without tokens or stream URLs:
 - `/api/health` includes `stream.stats` counters for cache entries, active
   jobs, preparations/cache hits, upstream bytes fetched and client bytes sent.
 
-Use `stream_*` breakdowns with paired runs to attribute waits to our
-preparation or to upstream, and use process/disk sampling plus `stream.stats`
-to check memory, cache and abandoned-work guardrails.
+The benchmark runner turns these plus client-observed operation timings and
+`/proc`/disk sampling into the reported metrics and per-workload logs summary.
 
 ## Implemented waste-removal and responsiveness changes
 
@@ -64,3 +74,5 @@ to check memory, cache and abandoned-work guardrails.
 - Client disconnects abort in-flight direct requests, progressive transcodes
   (killing ffmpeg) and full download/transcode jobs (shared duplicate waiters
   keep the job alive while any client still waits), cleaning temporary files.
+
+Correctness tests for these behaviours live in `tests/` and run in CI.
