@@ -68,9 +68,13 @@ Codes currently in use:
 | `GET` | `/api/events` | Server-Sent Events stream; sends `state` events on every change. |
 | `GET` | `/api/stream/:videoId` | Audio-only stream; supports a single `Range: bytes=...` request. |
 
-Static routes: `/` (`index.html`), `/app.js`, `/style.css` (all
-`Cache-Control: no-cache`), and `/favicon.ico` (204). If the web UI files are
-missing, `/` returns 500 and the asset routes return 404.
+Static routes: `/` (`index.html`, `Cache-Control: no-cache` with ETag),
+`/app.js`, `/style.css` (versioned with `?v=<content-hash>` from the HTML get
+`Cache-Control: public, max-age=31536000, immutable`; unversioned requests use
+`no-cache`), and `/favicon.ico` (204). Text assets support ETag/`If-None-Match`
+304 validation and gzip when `Accept-Encoding: gzip`; audio is never
+compressed. If the web UI files are missing, `/` returns 500 and the asset
+routes return 404.
 
 ### State payload
 
@@ -113,7 +117,21 @@ optional `thumbnail` (`string | null`).
   "authEnabled": false,
   "youtube": { "state": "ready", "cookieConfigured": false, "poTokenConfigured": true, "visitorData": "..." },
   "ffmpeg": true,
-  "stream": { "audioPreference": "aac" },
+  "stream": {
+    "audioPreference": "aac",
+    "stats": {
+      "cacheEntries": 0,
+      "cacheMaxEntries": 500,
+      "activeResolves": 0,
+      "activeTranscodeJobs": 0,
+      "activeProgressiveJobs": 0,
+      "prepares": 0,
+      "resolveCacheHits": 0,
+      "upstreamResponses": 0,
+      "upstreamBytesFetched": 0,
+      "clientBytesSent": 0
+    }
+  },
   "current": null
 }
 ```
@@ -196,8 +214,8 @@ selected track selected.
   Unsatisfiable ranges return `416`, including `Content-Range: bytes */<size>`
   when the size is known.
 - Response headers include `Content-Type` (the upstream audio MIME type, or
-  `audio/mpeg` for transcoded tracks), `Accept-Ranges: bytes`, and
-  `Cache-Control: no-store`.
+  `audio/mpeg` for transcoded tracks), `Accept-Ranges: bytes`,
+  `X-Audio-Mode: direct | transcode`, and `Cache-Control: no-store`.
 - Only audio bytes are returned. Proxied tracks stream directly from
   googlevideo; combined-only tracks are transcoded to a cached MP3 before
   serving.

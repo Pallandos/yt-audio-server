@@ -5,6 +5,7 @@ import {
   SERVICE_VERSION,
 } from '../version.js';
 import type { YouTubeInitStatus } from '../youtube/client.js';
+import type { StreamStats } from '../youtube/stream.js';
 
 export interface HealthInput {
   youtube: YouTubeInitStatus;
@@ -15,6 +16,7 @@ export interface HealthInput {
   currentTrack: Track | null;
   startedAt: number;
   now?: number;
+  streamStats?: StreamStats;
 }
 
 function youtubeCheck(status: YouTubeInitStatus): 'ok' | 'degraded' {
@@ -39,7 +41,10 @@ export function buildHealthPayload(input: HealthInput) {
     authEnabled: input.authEnabled,
     youtube: input.youtube,
     ffmpeg: input.ffmpeg,
-    stream: { audioPreference: input.audioPreference },
+    stream: {
+      audioPreference: input.audioPreference,
+      ...(input.streamStats ? { stats: input.streamStats } : {}),
+    },
     current: input.currentTrack,
     uptimeSec: Math.max(0, Math.round((now - input.startedAt) / 1000)),
     readiness: {

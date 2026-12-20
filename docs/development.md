@@ -25,6 +25,13 @@ npm run build       # tsc + copy src/web to dist/src/web
 
 Node.js 22+ is required.
 
+Performance checks are kept out of `tests/` and CI, in the `perf/` directory:
+`npm run perf:checks` runs deterministic local guardrail checks,
+`npm run perf:scenario` drives live YouTube scenarios against the running
+service, and `npm run perf:paired` compares a baseline checkout with the
+candidate in alternating runs. See [Performance](performance.md) and
+`perf/README.md`.
+
 ### Test suite
 
 - `tests/queue.test.ts`: queue add/next/move/previous/remove behavior,
@@ -35,6 +42,12 @@ Node.js 22+ is required.
 - `tests/stream-utils.test.ts`: audio format selection preferences and combined
   fallback, error when no audio exists, and `parseByteRange` for open, closed,
   suffix, clamping and invalid ranges.
+- Other tests cover cache eviction, SQLite state migration/corruption,
+  lifecycle shutdown, config/cookie/log redaction, stream range/refresh/
+  transcode behavior and YouTube search/token/error mapping.
+
+Opt-in performance guardrail checks live in `perf/checks/` and are run with
+`npm run perf:checks`; they are intentionally not part of CI.
 
 ### Live probe
 

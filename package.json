@@ -12,6 +12,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "probe": "tsx scripts/probe.ts",
     "test": "tsx --test tests/*.test.ts",
+    "perf": "tsx --test perf/checks/*.test.ts",
+    "perf:checks": "tsx --test perf/checks/*.test.ts",
+    "perf:scenario": "tsx perf/live/scenarios.ts",
+    "perf:paired": "tsx perf/live/paired.ts",
     "check": "npm run typecheck && npm test && npm run build"
   },
   "engines": {

@@ -49,8 +49,11 @@ calls:
 
 - `renderNowPlaying(state)`: title, artists, album, thumbnail/placeholder,
   button enabled/disabled states, Play/Pause label.
-- `renderQueue(state)`: queue items with index, thumbnail, clickable title
-  (plays that index), metadata/duration, and a Remove button; empty-state text.
+- `renderQueue(state)`: keyed reconciliation updates only changed queue rows
+  instead of rebuilding the list, preserving row/image nodes and handlers
+  across remove/move/selection updates. Rows show index, display-sized
+  thumbnail, clickable title (plays that index), metadata/duration, and move/
+  Remove controls. Empty-state text is reused while empty.
 - `applyStateToAudio(state)`:
   - When `currentTrack.videoId` changes, sets `audio.src` to
     `withToken('/api/stream/' + videoId)` and calls `audio.load()`.
@@ -73,8 +76,13 @@ Browser audio events are reported back:
 ## Search, queue and controls
 
 - Submitting the search form calls `GET /api/search?q=...`, shows
-  "Searching…", and renders results with thumbnail, title, artists/album/
-  duration, Add and Play buttons, or an error/empty message.
+  "Searching…", aborts the previous in-flight search request via
+  `AbortController`, and ignores late/aborted results. Results render with a
+  display-sized thumbnail, title, artists/album/duration, Add and Play
+  buttons, or an error/empty message.
+- Add, Play, Remove, Move, Toggle, Previous, Next and Clear update the visible
+  queue/audio optimistically and reconcile with the server response, rolling
+  back on failure. Multi-client reconciliation is not attempted.
 - **Add** sends `POST /api/queue` with `{ track }`.
 - **Play** adds the track the same way, finds its index with
   `queue.map(item => item.videoId).lastIndexOf(track.videoId)`, then calls
@@ -84,22 +92,29 @@ Browser audio events are reported back:
 - Prev/Next call `/api/player/previous` and `/api/player/next`; Toggle posts to
   `/api/player/play` or `/api/player/pause` based on `appState.isPlaying`;
   Clear posts to `/api/queue/clear`.
-- The queue UI has no reorder controls even though `POST /api/queue/move` is
-  available.
+- The queue UI exposes move-up/move-down controls that call
+  `POST /api/queue/move`, plus a Retry audio button shown when a slow load
+  suggests transcode preparation or when playback fails. Long waits show
+  "Preparing audio… (conversion may be required)" rather than appearing stuck,
+  and retries reload the current stream without discarding the queue.
+- `applyStateToAudio` and the queue/search rendering use sized thumbnail URLs
+  where the source host supports it and set explicit image dimensions.
 
 ## Events and health
 
 - `connectEvents()` opens `new EventSource(withToken('/api/events'))` and
-  applies each `state` event via `handleState`. EventSource reconnects
-  automatically; `onopen` marks the health pill `ok`, `onerror` is a no-op.
+  applies each `state` event via `handleState`. EventSource reconnects with
+  exponential backoff; `onopen` marks the health pill `ok` and an `onerror`
+  closes/probes health before reconnecting.
 - State is also fetched once at startup (`GET /api/state`). A 10-second polling
-  interval is registered, but in the current code its callback only calls
-  `refreshState()` when `!window.EventSource`; when EventSource exists, SSE is
-  the sole ongoing state source.
-- `refreshHealth()` runs at startup and every 15 seconds. It calls
-  `GET /api/health` and renders a summary such as `server ok · no cookies ·
-  PoToken · ffmpeg` (YouTube state, cookies, PoToken, ffmpeg, auth). The pill
-  is styled `ok` when YouTube is ready; otherwise it is `warn` when YouTube
-  errored or ffmpeg is unavailable, and `error` when the request fails (the
-  title gives a hint, including opening the page with `?token=YOUR_TOKEN` for
-  auth failures).
+  interval refreshes state only when hidden checks pass and SSE is absent or
+  stale; both this interval and the 15-second health refresh return early
+  while `document.hidden`, and `visibilitychange` refreshes health/state and
+  reconnects events when the tab becomes visible again.
+- `refreshHealth()` runs at startup and every 15 seconds while visible. It
+  calls `GET /api/health` and renders a summary such as `server ok · no
+  cookies · PoToken · ffmpeg` (YouTube state, cookies, PoToken, ffmpeg, auth).
+  The pill is styled `ok` when YouTube is ready; otherwise it is `warn` when
+  YouTube errored or ffmpeg is unavailable, and `error` when the request fails
+  (the title gives a hint, including opening the page with `?token=YOUR_TOKEN`
+  for auth failures).

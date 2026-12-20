@@ -49,6 +49,9 @@ UI. `npm run start:prod` runs `node dist/src/index.js`.
 | `npm run typecheck` | TypeScript check with `--noEmit` |
 | `npm test` | Run unit tests (`tsx --test tests/*.test.ts`) |
 | `npm run probe` | Live search/format/Range diagnostic (see [Development](development.md)) |
+| `npm run perf:checks` | Reproducible local performance guardrail checks under `perf/checks/` (not CI) |
+| `npm run perf:scenario` | Opt-in live-YouTube scenario with process/disk sampling |
+| `npm run perf:paired` | Alternating paired baseline vs candidate live comparison |
 
 ## Configuration
 
@@ -70,6 +73,8 @@ UI. `npm run start:prod` runs `node dist/src/index.js`.
 | `AUDIO_PREFERENCE` | `aac` | `aac` (MP4), `opus` (WebM), or `best`; falls back to the other audio-only format. `webm` maps to `opus`, `any` maps to `best`. |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg executable for the no-audio-only-format fallback. |
 | `STREAM_CACHE_TTL_MS` | `120000` | How long resolved (expiring) stream URLs are reused (0–3,600,000 ms). |
+| `STREAM_CACHE_MAX_ENTRIES` | `500` | Maximum resolved stream URL entries kept in the bounded LRU cache (1–100,000). |
+| `SEARCH_CACHE_TTL_MS` | `60000` | Short cache lifetime for repeated identical search queries and shared in-flight requests (0–3,600,000 ms). |
 
 Out-of-range or non-numeric values for numeric variables fall back to the
 default. The `DATA_DIR` layout is:

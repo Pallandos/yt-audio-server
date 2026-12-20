@@ -11,6 +11,11 @@ import {
 } from '../validation.js';
 
 import { mapYouTubeError } from './errors.js';
+import {
+  lookupTrackInfo,
+  rememberTrack,
+  rememberTracks,
+} from './metadata.js';
 
 interface SearchItemLike {
   id?: string;
@@ -34,6 +39,8 @@ interface SearchPageLike {
 
 const CONTINUATION_TTL_MS = 10 * 60_000;
 const MAX_CONTINUATIONS = 200;
+const DEFAULT_SEARCH_CACHE_TTL_MS = 60_000;
+const SEARCH_CACHE_MAX_ENTRIES = 100;
 
 interface StoredContinuation {
   page: SearchPageLike;
@@ -65,6 +72,117 @@ function storeContinuation(page: SearchPageLike): string | undefined {
   return id;
 }
 
+interface CachedSearchResult {
+  result: SearchPageResult;
+  expiresAt: number;
+}
+
+class SearchResultCache {
+  readonly #entries = new Map<string, CachedSearchResult>();
+
+  get(key: string, now: number): SearchPageResult | undefined {
+    const entry = this.#entries.get(key);
+    if (!entry) return undefined;
+    if (now >= entry.expiresAt) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    // Refresh LRU recency.
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+    return cloneResult(entry.result);
+  }
+
+  set(key: string, result: SearchPageResult, ttlMs: number, now: number): void {
+    if (ttlMs <= 0) return;
+    this.#entries.delete(key);
+    this.#entries.set(key, {
+      result: cloneResult(result),
+      expiresAt: now + ttlMs,
+    });
+    while (this.#entries.size > SEARCH_CACHE_MAX_ENTRIES) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+  }
+
+  prune(now: number): void {
+    for (const [key, entry] of this.#entries) {
+      if (now >= entry.expiresAt) this.#entries.delete(key);
+    }
+    while (this.#entries.size > SEARCH_CACHE_MAX_ENTRIES) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+}
+
+interface SearchRuntimeState {
+  results: SearchResultCache;
+  inflight: Map<string, Promise<SearchPageResult>>;
+}
+
+const searchStates = new WeakMap<object, SearchRuntimeState>();
+const searchCaches = new Set<SearchResultCache>();
+
+function searchStateFor(yt: object): SearchRuntimeState {
+  let state = searchStates.get(yt);
+  if (!state) {
+    const results = new SearchResultCache();
+    state = { results, inflight: new Map() };
+    searchStates.set(yt, state);
+    searchCaches.add(results);
+  }
+  return state;
+}
+
+function abortError(): AppError {
+  return new AppError(499, 'Search cancelled', 'REQUEST_ABORTED');
+}
+
+function awaitAbortable<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function cloneTrack(track: Track): Track {
+  return { ...track, artists: [...track.artists] };
+}
+
+function cloneResult(result: SearchPageResult): SearchPageResult {
+  return {
+    results: result.results.map(cloneTrack),
+    ...(result.continuation ? { continuation: result.continuation } : {}),
+  };
+}
+
 function pickThumbnail(item: SearchItemLike): string | undefined {
   const candidates = (item.thumbnails ?? [])
     .filter((thumb) => Boolean(thumb?.url))
@@ -93,9 +211,7 @@ export function parseDurationSeconds(
       ) {
         return Math.max(
           0,
-          Math.round(
-            parts.reduce((total, part) => total * 60 + part, 0),
-          ),
+          Math.round(parts.reduce((total, part) => total * 60 + part, 0)),
         );
       }
     }
@@ -141,14 +257,56 @@ export interface SearchPageResult {
   continuation?: string;
 }
 
+export interface SearchPageOptions {
+  continuation?: string;
+  limit?: number;
+  signal?: AbortSignal;
+  /** Short result cache TTL for repeated searches. Defaults to 60 seconds. */
+  cacheTtlMs?: number;
+}
+
+async function performInitialSearch(
+  yt: Innertube,
+  ytKey: object,
+  query: string,
+  limit: number,
+): Promise<SearchPageResult> {
+  try {
+    let result = (await yt.music.search(query, {
+      type: 'song',
+    })) as unknown as SearchPageLike;
+    let items = (result.songs?.contents ?? []) as unknown as SearchItemLike[];
+
+    if (items.length === 0) {
+      result = (await yt.music.search(query, {
+        type: 'video',
+      })) as unknown as SearchPageLike;
+      items = (result.videos?.contents ?? []) as unknown as SearchItemLike[];
+    }
+
+    const results = mapItems(items, limit);
+    rememberTracks(ytKey, results);
+    const continuation = storeContinuation(result);
+    return { results, ...(continuation ? { continuation } : {}) };
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw mapYouTubeError(
+      error,
+      'YT_SEARCH_FAILED',
+      'YouTube Music search failed',
+    );
+  }
+}
+
 /**
  * Searches YouTube Music songs with a videos fallback and returns an opaque
- * continuation id for loading another page.
+ * continuation id for loading another page. Initial pages are briefly cached
+ * and concurrent identical searches share one in-flight upstream request.
  */
 export async function searchTracksPage(
   yt: Innertube,
   query: string,
-  options: { continuation?: string; limit?: number } = {},
+  options: SearchPageOptions = {},
 ): Promise<SearchPageResult> {
   const parsed = searchQuerySchema.safeParse({
     q: query,
@@ -160,9 +318,12 @@ export async function searchTracksPage(
   }
   const trimmed = parsed.data.q;
   const limit = parsed.data.limit ?? 25;
+  const signal = options.signal;
+  if (signal?.aborted) throw abortError();
 
   try {
     if (parsed.data.continuation) {
+      pruneContinuations();
       const stored = continuations.get(parsed.data.continuation);
       if (!stored || typeof stored.page.getContinuation !== 'function') {
         throw new AppError(
@@ -171,31 +332,45 @@ export async function searchTracksPage(
           'BAD_CONTINUATION',
         );
       }
-      const nextPage = await stored.page.getContinuation();
+      const nextPage = await awaitAbortable(stored.page.getContinuation(), signal);
       const nextContents = nextPage.contents;
       const rawItems = Array.isArray(nextContents)
         ? nextContents
         : nextContents?.contents;
       const results = mapItems(rawItems, limit);
+      rememberTracks(yt as object, results);
       const continuation = storeContinuation(nextPage);
       return { results, ...(continuation ? { continuation } : {}) };
     }
 
-    let result = (await yt.music.search(trimmed, {
-      type: 'song',
-    })) as unknown as SearchPageLike;
-    let items = (result.songs?.contents ?? []) as unknown as SearchItemLike[];
+    const ytKey = yt as object;
+    const state = searchStateFor(ytKey);
+    const now = Date.now();
+    const cacheKey = `${trimmed}\u0000${limit}`;
+    const cached = state.results.get(cacheKey, now);
+    if (cached) return cached;
 
-    if (items.length === 0) {
-      result = (await yt.music.search(trimmed, {
-        type: 'video',
-      })) as unknown as SearchPageLike;
-      items = (result.videos?.contents ?? []) as unknown as SearchItemLike[];
+    let inflight = state.inflight.get(cacheKey);
+    if (!inflight) {
+      const promise = performInitialSearch(yt, ytKey, trimmed, limit);
+      promise.catch(() => undefined);
+      state.inflight.set(cacheKey, promise);
+      const ttlMs = options.cacheTtlMs ?? DEFAULT_SEARCH_CACHE_TTL_MS;
+      void promise.then(
+        (result) => {
+          state.results.set(cacheKey, result, ttlMs, Date.now());
+        },
+        () => undefined,
+      );
+      void promise.finally(() => {
+        if (state.inflight.get(cacheKey) === promise) {
+          state.inflight.delete(cacheKey);
+        }
+      });
+      inflight = promise;
     }
 
-    const results = mapItems(items, limit);
-    const continuation = storeContinuation(result);
-    return { results, ...(continuation ? { continuation } : {}) };
+    return cloneResult(await awaitAbortable(inflight, signal));
   } catch (error) {
     if (error instanceof AppError) throw error;
     throw mapYouTubeError(
@@ -209,14 +384,16 @@ export async function searchTracksPage(
 export async function searchTracks(
   yt: Innertube,
   query: string,
+  options: Omit<SearchPageOptions, 'continuation'> = {},
 ): Promise<Track[]> {
-  const { results } = await searchTracksPage(yt, query);
+  const { results } = await searchTracksPage(yt, query, options);
   return results;
 }
 
 /** @internal test helper */
 export function clearSearchContinuations(): void {
   continuations.clear();
+  for (const cache of searchCaches) cache.clear();
 }
 
 export async function getTrackInfo(
@@ -226,6 +403,9 @@ export async function getTrackInfo(
   if (!isValidVideoId(videoId)) {
     throw new AppError(400, 'Invalid videoId', 'BAD_VIDEO_ID');
   }
+
+  const cached = lookupTrackInfo(yt as object, videoId);
+  if (cached) return cached;
 
   try {
     const info = await yt.music.getInfo(videoId);
@@ -241,7 +421,7 @@ export async function getTrackInfo(
     const title = basic.title;
     const author = basic.author?.trim();
 
-    return {
+    const track: Track = {
       videoId,
       title,
       artists: author ? [author] : ['Unknown artist'],
@@ -249,6 +429,8 @@ export async function getTrackInfo(
       duration: Math.max(0, Math.round(basic.duration ?? 0)),
       thumbnail: thumbnails[0]?.url ?? null,
     };
+    rememberTrack(yt as object, track);
+    return cloneTrack(track);
   } catch (error) {
     if (error instanceof AppError) throw error;
     throw mapYouTubeError(
@@ -258,3 +440,10 @@ export async function getTrackInfo(
     );
   }
 }
+
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  pruneContinuations(now);
+  for (const cache of searchCaches) cache.prune(now);
+}, 60_000);
+cleanupTimer.unref?.();

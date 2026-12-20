@@ -24,6 +24,9 @@ Electron or the Pear Desktop application and needs no display server.
   audio state sync and UI behavior.
 - [Development](development.md) — tests, typecheck, probe script, conventions,
   known limitations and next steps.
+- [Performance](performance.md) — opt-in performance checks under `perf/`,
+  instrumentation, reproducible local checks and paired live-YouTube
+  baseline/candidate measurements.
 - [Operations](operations.md) — security posture, deployment guidance,
   sensitive data and diagnostics.
 

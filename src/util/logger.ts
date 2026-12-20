@@ -23,6 +23,8 @@ const NON_SECRET_KEY_ALLOWLIST = new Set([
   'cookieConfigured',
   'cookieCount',
   'poTokenConfigured',
+  // Numeric duration of the playback PoToken mint step, never a token value.
+  'tokenMs',
 ]);
 
 let configuredLevel: LogLevel = 'info';

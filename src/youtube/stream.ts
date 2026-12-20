@@ -24,12 +24,14 @@ import {
   type ByteRange,
   type RangeSpec,
 } from '../http/range.js';
+import { BoundedTtlCache } from '../util/bounded-cache.js';
 import { pruneCacheDir } from '../util/cache.js';
 import { logger } from '../util/logger.js';
 
 import { scopedPlayer, type YouTubeService } from './client.js';
 import { mapYouTubeError, playabilityError } from './errors.js';
 import { selectAudioFormat } from './formats.js';
+import { rememberBasicInfo } from './metadata.js';
 
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -51,6 +53,39 @@ export interface StreamOpenOptions {
   signal?: AbortSignal;
 }
 
+export interface PreparationTiming {
+  infoMs: number;
+  tokenMs: number;
+  decipherMs: number;
+  totalMs: number;
+  requiresTranscode: boolean;
+  itag: number;
+}
+
+export interface StreamStats {
+  cacheEntries: number;
+  cacheMaxEntries: number;
+  activeResolves: number;
+  activeTranscodeJobs: number;
+  activeProgressiveJobs: number;
+  prepares: number;
+  resolveCacheHits: number;
+  upstreamResponses: number;
+  upstreamBytesFetched: number;
+  clientBytesSent: number;
+}
+
+interface ResolveOptions {
+  signal?: AbortSignal;
+  prefetch?: boolean;
+}
+
+interface ResolveFlight {
+  promise: Promise<ResolvedAudio>;
+  refs: number;
+  abandoned: boolean;
+}
+
 interface StreamRequest {
   videoId: string;
   range?: RangeSpec;
@@ -65,6 +100,13 @@ interface ProgressiveJob {
   abort: (error?: Error) => void;
 }
 
+interface TranscodeJob {
+  promise: Promise<string>;
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+}
+
 interface StreamHeaderInput {
   contentType: string;
   requestedRange: boolean;
@@ -72,6 +114,45 @@ interface StreamHeaderInput {
   totalSize?: number;
   upstreamContentLength?: string | null;
   upstreamContentRange?: string | null;
+  audioMode?: 'direct' | 'transcode';
+}
+
+function roundMs(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function abortError(message = 'Client closed request'): AppError {
+  return new AppError(499, message, 'REQUEST_ABORTED');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError();
+}
+
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 function parseContentRangeTotal(header: string | null): number | undefined {
@@ -88,6 +169,9 @@ function buildStreamHeaders(input: StreamHeaderInput): Headers {
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
   });
+  if (input.audioMode) {
+    headers.set('X-Audio-Mode', input.audioMode);
+  }
 
   if (!input.requestedRange) {
     const total =
@@ -162,16 +246,43 @@ function ffmpegExitError(code: number | null, stderr: string): AppError {
 export class StreamService {
   readonly #youtube: YouTubeService;
   readonly #config: Config;
-  readonly #cache = new Map<string, ResolvedAudio>();
-  readonly #resolveInFlight = new Map<string, Promise<ResolvedAudio>>();
-  readonly #transcodeJobs = new Map<string, Promise<string>>();
+  readonly #cache: BoundedTtlCache<string, ResolvedAudio>;
+  readonly #resolveInFlight = new Map<string, ResolveFlight>();
+  readonly #transcodeJobs = new Map<string, TranscodeJob>();
   readonly #progressiveJobs = new Map<string, ProgressiveJob>();
   readonly #activeChildren = new Set<ChildProcess>();
   readonly #shutdown = new AbortController();
+  readonly #maintenanceTimer: NodeJS.Timeout;
+  readonly #stats = {
+    prepares: 0,
+    resolveCacheHits: 0,
+    upstreamResponses: 0,
+    upstreamBytesFetched: 0,
+    clientBytesSent: 0,
+  };
 
   constructor(youtube: YouTubeService, config: Config) {
     this.#youtube = youtube;
     this.#config = config;
+    this.#cache = new BoundedTtlCache<string, ResolvedAudio>({
+      maxEntries: config.streamCacheMaxEntries,
+      ttlMs: config.streamCacheTtlMs,
+    });
+    this.#maintenanceTimer = setInterval(() => {
+      this.#cache.prune();
+    }, 60_000);
+    this.#maintenanceTimer.unref?.();
+  }
+
+  stats(): StreamStats {
+    return {
+      cacheEntries: this.#cache.size,
+      cacheMaxEntries: this.#config.streamCacheMaxEntries,
+      activeResolves: this.#resolveInFlight.size,
+      activeTranscodeJobs: this.#transcodeJobs.size,
+      activeProgressiveJobs: this.#progressiveJobs.size,
+      ...this.#stats,
+    };
   }
 
   pruneCache() {
@@ -182,7 +293,17 @@ export class StreamService {
   }
 
   close(): void {
+    clearInterval(this.#maintenanceTimer);
     this.#shutdown.abort();
+    for (const job of this.#transcodeJobs.values()) {
+      try {
+        job.controller.abort(
+          new AppError(503, 'Server is shutting down', 'SHUTTING_DOWN'),
+        );
+      } catch {
+        // ignore
+      }
+    }
     for (const child of this.#activeChildren) {
       try {
         child.kill('SIGKILL');
@@ -200,37 +321,126 @@ export class StreamService {
     }
   }
 
-  async resolve(videoId: string, force = false): Promise<ResolvedAudio> {
+  async resolve(
+    videoId: string,
+    force = false,
+    options: ResolveOptions = {},
+  ): Promise<ResolvedAudio> {
+    throwIfAborted(options.signal);
     if (force) this.#cache.delete(videoId);
 
-    const now = Date.now();
     if (!force) {
       const cached = this.#cache.get(videoId);
       if (
         cached &&
-        now - cached.resolvedAt < this.#config.streamCacheTtlMs
+        Date.now() - cached.resolvedAt < this.#config.streamCacheTtlMs
       ) {
+        this.#stats.resolveCacheHits += 1;
         return cached;
       }
+      if (cached) this.#cache.delete(videoId);
     }
 
     const existing = this.#resolveInFlight.get(videoId);
-    if (existing) return existing;
+    if (existing) return this.#waitForFlight(existing, options.signal);
 
-    const promise = this.#resolveFresh(videoId);
-    this.#resolveInFlight.set(videoId, promise);
-    try {
-      return await promise;
-    } finally {
-      if (this.#resolveInFlight.get(videoId) === promise) {
-        this.#resolveInFlight.delete(videoId);
-      }
-    }
+    const flight = {
+      refs: 0,
+      abandoned: false,
+    } as ResolveFlight;
+    const promise = this.#resolveFresh(videoId, () => flight.abandoned).finally(
+      () => {
+        if (this.#resolveInFlight.get(videoId) === flight) {
+          this.#resolveInFlight.delete(videoId);
+        }
+      },
+    );
+    promise.catch(() => undefined);
+    flight.promise = promise;
+    this.#resolveInFlight.set(videoId, flight);
+    return this.#waitForFlight(flight, options.signal);
   }
 
-  async #resolveFresh(videoId: string): Promise<ResolvedAudio> {
-    const { yt } = await this.#youtube.ready();
+  /** Resolve metadata and the stream URL for a likely next track only. */
+  prepare(videoId: string, signal?: AbortSignal): Promise<ResolvedAudio> {
+    return this.resolve(videoId, false, { signal, prefetch: true });
+  }
 
+  async #waitForFlight(
+    flight: ResolveFlight,
+    signal?: AbortSignal,
+  ): Promise<ResolvedAudio> {
+    if (signal?.aborted) {
+      if (flight.refs === 0) flight.abandoned = true;
+      throw abortError();
+    }
+
+    flight.refs += 1;
+    if (!signal) {
+      try {
+        return await flight.promise;
+      } finally {
+        flight.refs -= 1;
+      }
+    }
+
+    return await new Promise<ResolvedAudio>((resolve, reject) => {
+      let done = false;
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      const finish = () => {
+        cleanup();
+        flight.refs -= 1;
+      };
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        finish();
+        if (flight.refs === 0) flight.abandoned = true;
+        reject(abortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      flight.promise.then(
+        (value) => {
+          if (done) return;
+          done = true;
+          finish();
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (done) return;
+          done = true;
+          finish();
+          reject(error);
+        },
+      );
+    });
+  }
+
+  async #resolveFresh(
+    videoId: string,
+    isAbandoned?: () => boolean,
+  ): Promise<ResolvedAudio> {
+    const startedAt = performance.now();
+    const { yt } = await this.#youtube.ready();
+    if (isAbandoned?.()) throw abortError('Track preparation cancelled');
+
+    // The per-video playback PoToken is independent of track info, so mint it
+    // alongside the metadata request instead of after the format selection.
+    const tokenStarted = performance.now();
+    const tokenPromise = (async (): Promise<{
+      token?: string;
+      ms: number;
+      error?: unknown;
+    }> => {
+      try {
+        const token = await this.#youtube.playerToken(videoId);
+        return { token, ms: performance.now() - tokenStarted };
+      } catch (error) {
+        return { error, ms: performance.now() - tokenStarted };
+      }
+    })();
+
+    const infoStarted = performance.now();
     let info;
     try {
       info = await yt.music.getInfo(videoId);
@@ -241,6 +451,14 @@ export class StreamService {
         'Could not fetch track info',
       );
     }
+    const infoMs = performance.now() - infoStarted;
+    rememberBasicInfo(
+      yt as object,
+      videoId,
+      (info as { basic_info?: Parameters<typeof rememberBasicInfo>[2] })
+        .basic_info,
+    );
+    if (isAbandoned?.()) throw abortError('Track preparation cancelled');
 
     const unplayable = playabilityError(info.playability_status);
     if (unplayable) throw unplayable;
@@ -264,16 +482,17 @@ export class StreamService {
 
     const { format, requiresTranscode } = selection;
 
-    let playerToken: string | undefined;
-    try {
-      playerToken = await this.#youtube.playerToken(videoId);
-    } catch (error) {
+    const tokenResult = await tokenPromise;
+    if (tokenResult.error !== undefined) {
       logger.warn('Could not mint playback PoToken', {
         videoId,
-        error: errorMessage(error),
+        error: errorMessage(tokenResult.error),
       });
     }
+    const playerToken = tokenResult.token;
+    if (isAbandoned?.()) throw abortError('Track preparation cancelled');
 
+    const decipherStarted = performance.now();
     let sourceUrl: string;
     try {
       const player = scopedPlayer(yt.session.player, playerToken);
@@ -286,6 +505,8 @@ export class StreamService {
         { cause: error },
       );
     }
+    const decipherMs = performance.now() - decipherStarted;
+    if (isAbandoned?.()) throw abortError('Track preparation cancelled');
 
     if (!sourceUrl) {
       throw new AppError(
@@ -307,6 +528,18 @@ export class StreamService {
       userAgent: yt.session.context.client.userAgent || DEFAULT_USER_AGENT,
     };
 
+    const timing: PreparationTiming = {
+      infoMs: roundMs(infoMs),
+      tokenMs: roundMs(tokenResult.ms),
+      decipherMs: roundMs(decipherMs),
+      totalMs: roundMs(performance.now() - startedAt),
+      requiresTranscode,
+      itag: format.itag,
+    };
+    logger.info('stream_prepare', { videoId, ...timing });
+
+    if (isAbandoned?.()) throw abortError('Track preparation cancelled');
+    this.#stats.prepares += 1;
     this.#cache.set(videoId, resolved);
     return resolved;
   }
@@ -314,7 +547,7 @@ export class StreamService {
   async #fetchSource(
     resolved: ResolvedAudio,
     rangeHeader?: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; phase?: string } = {},
   ): Promise<Response> {
     const controller = new AbortController();
     const timeoutMs = this.#config.upstreamTimeoutMs;
@@ -343,6 +576,15 @@ export class StreamService {
     }, timeoutMs);
     timer.unref?.();
 
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(timer);
+      this.#shutdown.signal.removeEventListener('abort', onShutdown);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+    };
+
     const headers: Record<string, string> = {
       'User-Agent': resolved.userAgent,
       Accept: '*/*',
@@ -351,13 +593,16 @@ export class StreamService {
     };
     if (rangeHeader !== undefined) headers.Range = rangeHeader;
 
+    const startedAt = performance.now();
+    let response: Response;
     try {
-      return await fetch(resolved.sourceUrl, {
+      response = await fetch(resolved.sourceUrl, {
         headers,
         redirect: 'follow',
         signal: controller.signal,
       });
     } catch (error) {
+      cleanup();
       if (this.#shutdown.signal.aborted) {
         throw new AppError(
           503,
@@ -367,12 +612,7 @@ export class StreamService {
         );
       }
       if (options.signal?.aborted) {
-        throw new AppError(
-          499,
-          'Client closed request',
-          'REQUEST_ABORTED',
-          { cause: error },
-        );
+        throw abortError();
       }
       if (controller.signal.aborted) {
         throw new AppError(
@@ -383,22 +623,110 @@ export class StreamService {
         );
       }
       throw error;
-    } finally {
-      clearTimeout(timer);
     }
+
+    // The header timeout only covers reaching headers; the body is aborted by
+    // shutdown/client signal or when the consumer cancels the response.
+    clearTimeout(timer);
+    this.#stats.upstreamResponses += 1;
+    logger.info('stream_upstream', {
+      videoId: resolved.videoId,
+      phase: options.phase ?? 'direct',
+      status: response.status,
+      durationMs: roundMs(performance.now() - startedAt),
+    });
+
+    if (!response.body) {
+      cleanup();
+      return response;
+    }
+    return this.#wrapUpstreamResponse(response, cleanup);
+  }
+
+  #wrapUpstreamResponse(response: Response, cleanup: () => void): Response {
+    const reader = response.body!.getReader();
+    let cleaned = false;
+    const finish = () => {
+      if (cleaned) return;
+      cleaned = true;
+      cleanup();
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            finish();
+            controller.close();
+            return;
+          }
+          this.#stats.upstreamBytesFetched += value.byteLength;
+          controller.enqueue(value);
+        } catch (error) {
+          finish();
+          controller.error(error);
+        }
+      },
+      cancel: async (reason) => {
+        finish();
+        try {
+          await reader.cancel(reason);
+        } catch {
+          // ignore cancellation races
+        }
+      },
+    });
+    return new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+
+  #countClientResponse(response: Response): Response {
+    if (!response.body) return response;
+    const reader = response.body.getReader();
+    const stream = new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          this.#stats.clientBytesSent += value.byteLength;
+          controller.enqueue(value);
+        } catch (error) {
+          controller.error(error);
+        }
+      },
+      cancel: async (reason) => {
+        try {
+          await reader.cancel(reason);
+        } catch {
+          // ignore cancellation races
+        }
+      },
+    });
+    return new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
   }
 
   async #fetchWithRefresh(
     videoId: string,
     range: RangeSpec | undefined,
     signal?: AbortSignal,
+    phase = 'direct',
   ): Promise<{ resolved: ResolvedAudio; response: Response }> {
-    let resolved = await this.resolve(videoId);
+    let resolved = await this.resolve(videoId, false, { signal });
     resolved = await this.#ensureContentLength(videoId, resolved, signal);
     let response = await this.#fetchSource(
       resolved,
       this.#upstreamRange(resolved, range),
-      { signal },
+      { signal, phase },
     );
 
     if ([401, 403, 404, 410].includes(response.status)) {
@@ -406,13 +734,13 @@ export class StreamService {
       this.#cache.delete(videoId);
       resolved = await this.#ensureContentLength(
         videoId,
-        await this.resolve(videoId, true),
+        await this.resolve(videoId, true, { signal }),
         signal,
       );
       response = await this.#fetchSource(
         resolved,
         this.#upstreamRange(resolved, range),
-        { signal },
+        { signal, phase: `${phase}:refresh` },
       );
     }
 
@@ -456,9 +784,12 @@ export class StreamService {
   ): Promise<ResolvedAudio> {
     if (resolved.contentLength && resolved.contentLength > 0) return resolved;
 
+    const startedAt = performance.now();
     const probe = await this.#fetchSource(resolved, 'bytes=0-1023', {
       signal,
+      phase: 'probe',
     });
+    let foundLength: number | undefined;
     try {
       let total: number | undefined;
       const contentRange = probe.headers.get('content-range');
@@ -472,6 +803,7 @@ export class StreamService {
       }
 
       if (total) {
+        foundLength = total;
         const updated: ResolvedAudio = { ...resolved, contentLength: total };
         const current = this.#cache.get(videoId);
         if (
@@ -485,6 +817,11 @@ export class StreamService {
       }
       return resolved;
     } finally {
+      logger.info('stream_length_probe', {
+        videoId,
+        durationMs: roundMs(performance.now() - startedAt),
+        foundLength: foundLength ?? null,
+      });
       await probe.body?.cancel().catch(() => undefined);
     }
   }
@@ -514,18 +851,36 @@ export class StreamService {
       method: options.method ?? 'GET',
       signal: options.signal,
     };
-    const resolved = await this.resolve(videoId);
+    const startedAt = performance.now();
+    try {
+      const resolved = await this.resolve(videoId, false, {
+        signal: options.signal,
+      });
 
-    if (resolved.requiresTranscode) {
-      return await this.#openTranscode(request);
+      const response = resolved.requiresTranscode
+        ? await this.#openTranscode(request)
+        : await this.#openDirect(request);
+      logger.info('stream_open', {
+        videoId,
+        mode: resolved.requiresTranscode ? 'transcode' : 'direct',
+        requestedRange: range !== undefined,
+        durationMs: roundMs(performance.now() - startedAt),
+      });
+      return this.#countClientResponse(response);
+    } catch (error) {
+      logger.info('stream_open_failed', {
+        videoId,
+        durationMs: roundMs(performance.now() - startedAt),
+        ...(error instanceof AppError ? { errorCode: error.code } : {}),
+      });
+      throw error;
     }
-    return await this.#openDirect(request);
   }
 
   async #openDirect(request: StreamRequest): Promise<Response> {
     const { videoId, range, method, signal } = request;
     const requestedRange = range !== undefined;
-    let resolved = await this.resolve(videoId);
+    let resolved = await this.resolve(videoId, false, { signal });
     resolved = await this.#ensureContentLength(videoId, resolved, signal);
 
     let byteRange: ByteRange | null = null;
@@ -551,6 +906,7 @@ export class StreamService {
       videoId,
       range,
       signal,
+      'direct',
     );
 
     if (response.status === 416) {
@@ -588,6 +944,7 @@ export class StreamService {
       totalSize: streamInfo.contentLength,
       upstreamContentLength: response.headers.get('content-length'),
       upstreamContentRange: response.headers.get('content-range'),
+      audioMode: 'direct',
     });
     const status = requestedRange && response.status === 206 ? 206 : 200;
     return new Response(response.body, { status, headers });
@@ -603,6 +960,7 @@ export class StreamService {
       requestedRange,
       range: byteRange,
       totalSize: resolved.contentLength,
+      audioMode: 'direct',
     });
     return new Response(null, {
       status: byteRange ? 206 : 200,
@@ -627,7 +985,8 @@ export class StreamService {
   }
 
   async #fallbackToFullTranscode(request: StreamRequest): Promise<Response> {
-    const filePath = await this.#ensureTranscoded(request.videoId);
+    throwIfAborted(request.signal);
+    const filePath = await this.#ensureTranscoded(request.videoId, request.signal);
     return await this.#serveFile(request, filePath);
   }
 
@@ -645,6 +1004,7 @@ export class StreamService {
           contentType: 'audio/mpeg',
           requestedRange: false,
           range: null,
+          audioMode: 'transcode',
         }),
       });
     }
@@ -660,11 +1020,11 @@ export class StreamService {
     const existing = this.#progressiveJobs.get(videoId);
     if (existing) {
       try {
-        const filePath = await existing.promise;
+        const filePath = await awaitWithAbort(existing.promise, signal);
         return await this.#serveFile(request, filePath);
       } catch (error) {
         if (signal?.aborted) {
-          throw new AppError(499, 'Client closed request', 'REQUEST_ABORTED');
+          throw abortError();
         }
         logger.warn('Waiting progressive transcode failed, falling back', {
           videoId,
@@ -679,7 +1039,7 @@ export class StreamService {
       await job.firstByte;
     } catch (error) {
       if (signal?.aborted) {
-        throw new AppError(499, 'Client closed request', 'REQUEST_ABORTED');
+        throw abortError();
       }
       logger.warn('Progressive transcode failed before first byte, falling back', {
         videoId,
@@ -696,6 +1056,7 @@ export class StreamService {
           contentType: 'audio/mpeg',
           requestedRange: false,
           range: null,
+          audioMode: 'transcode',
         }),
       },
     );
@@ -800,6 +1161,7 @@ export class StreamService {
         videoId,
         undefined,
         fetchController.signal,
+        'transcode',
       );
 
       if (!response.ok || !response.body) {
@@ -918,46 +1280,96 @@ export class StreamService {
     return job;
   }
 
-  async #ensureTranscoded(videoId: string): Promise<string> {
+  async #ensureTranscoded(
+    videoId: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    throwIfAborted(signal);
     const cached = this.#cacheHit(videoId);
     if (cached) return cached;
 
     const progressive = this.#progressiveJobs.get(videoId);
     if (progressive) {
       try {
-        const filePath = await progressive.promise;
+        const filePath = await awaitWithAbort(progressive.promise, signal);
         if (existsSync(filePath) && statSync(filePath).size > 14) {
           return filePath;
         }
       } catch {
+        if (signal?.aborted) throw abortError();
         // fall through to the download-then-transcode path
       }
     }
 
-    const existing = this.#transcodeJobs.get(videoId);
-    if (existing) return await existing;
-
-    const filePath = this.#cacheFilePath(videoId);
-    const job = this.#transcodeJob(videoId, filePath);
-    const tracked = job.finally(() => {
-      if (this.#transcodeJobs.get(videoId) === tracked) {
-        this.#transcodeJobs.delete(videoId);
+    let job = this.#transcodeJobs.get(videoId);
+    if (!job) {
+      const controller = new AbortController();
+      const onShutdown = () =>
+        controller.abort(
+          new AppError(503, 'Server is shutting down', 'SHUTTING_DOWN'),
+        );
+      if (this.#shutdown.signal.aborted) onShutdown();
+      else {
+        this.#shutdown.signal.addEventListener('abort', onShutdown, {
+          once: true,
+        });
       }
-    });
-    this.#transcodeJobs.set(videoId, tracked);
-    return await tracked;
+      const filePath = this.#cacheFilePath(videoId);
+      const created: TranscodeJob = {
+        promise: Promise.resolve(filePath),
+        controller,
+        waiters: 0,
+        settled: false,
+      };
+      const promise = this.#transcodeJob(videoId, filePath, controller.signal)
+        .finally(() => {
+          created.settled = true;
+          this.#shutdown.signal.removeEventListener('abort', onShutdown);
+          if (this.#transcodeJobs.get(videoId) === created) {
+            this.#transcodeJobs.delete(videoId);
+          }
+        });
+      promise.catch(() => undefined);
+      created.promise = promise;
+      this.#transcodeJobs.set(videoId, created);
+      job = created;
+    }
+
+    job.waiters += 1;
+    try {
+      return await awaitWithAbort(job.promise, signal);
+    } catch (error) {
+      if (signal?.aborted) throw abortError();
+      throw error;
+    } finally {
+      job.waiters -= 1;
+      if (
+        !job.settled &&
+        job.waiters === 0 &&
+        signal?.aborted &&
+        !job.controller.signal.aborted
+      ) {
+        job.controller.abort(abortError());
+      }
+    }
   }
 
-  async #transcodeJob(videoId: string, filePath: string): Promise<string> {
+  async #transcodeJob(
+    videoId: string,
+    filePath: string,
+    signal: AbortSignal,
+  ): Promise<string> {
     mkdirSync(this.#config.cacheDir, { recursive: true });
     const tmpPath = tempPathFor(filePath, 'part');
     const inputPath = tempPathFor(filePath, 'input');
 
     try {
+      throwIfAborted(signal);
       const { response } = await this.#fetchWithRefresh(
         videoId,
         undefined,
-        this.#shutdown.signal,
+        signal,
+        'transcode',
       );
 
       if (!response.ok || !response.body) {
@@ -974,12 +1386,15 @@ export class StreamService {
         Readable.fromWeb(response.body as never),
         createWriteStream(inputPath),
       );
-      await this.#runFfmpeg(inputPath, tmpPath);
+      throwIfAborted(signal);
+      await this.#runFfmpeg(inputPath, tmpPath, signal);
+      throwIfAborted(signal);
       renameSync(tmpPath, filePath);
       this.pruneCache();
       return filePath;
     } catch (error) {
       rmSync(tmpPath, { force: true });
+      if (signal.aborted) throw abortError();
       if (error instanceof AppError) throw error;
       throw new AppError(
         502,
@@ -992,7 +1407,12 @@ export class StreamService {
     }
   }
 
-  async #runFfmpeg(inputPath: string, outputPath: string): Promise<void> {
+  async #runFfmpeg(
+    inputPath: string,
+    outputPath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) throw abortError();
     await new Promise<void>((resolve, reject) => {
       const child = this.#spawnFfmpeg(inputPath, outputPath, false);
 
@@ -1002,9 +1422,23 @@ export class StreamService {
         if (settled) return;
         settled = true;
         this.#activeChildren.delete(child);
+        signal?.removeEventListener('abort', onAbort);
         if (error) reject(error);
         else resolve();
       };
+      const onAbort = () => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(abortError());
+      };
+
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
 
       child.stderr?.on('data', (chunk: Buffer) => {
         if (stderr.length < 4000) stderr += chunk.toString();
@@ -1045,6 +1479,7 @@ export class StreamService {
       requestedRange,
       range,
       totalSize: size,
+      audioMode: 'transcode',
     });
     const status = range ? 206 : 200;
 

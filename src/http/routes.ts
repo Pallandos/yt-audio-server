@@ -129,6 +129,10 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
         state: ctx.session.getState(),
         currentTrack: ctx.session.getCurrentTrack() ?? null,
         startedAt,
+        streamStats:
+          typeof ctx.stream?.stats === 'function'
+            ? ctx.stream.stats()
+            : undefined,
       }),
     );
   });
@@ -151,6 +155,8 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
     const { results, continuation } = await searchTracksPage(yt, parsed.q, {
       continuation: parsed.continuation,
       limit: parsed.limit,
+      signal: c.req.raw.signal,
+      cacheTtlMs: ctx.config.searchCacheTtlMs,
     });
     return jsonResponse({ results, ...(continuation ? { continuation } : {}) });
   });
