@@ -19,7 +19,7 @@ function track(id: string, title = id): Track {
 }
 
 test('queue operations and persistence', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-audio-queue-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-queue-'));
   const stateFile = join(dir, 'state.json');
 
   try {
@@ -73,7 +73,7 @@ test('queue operations and persistence', () => {
 });
 
 test('selecting and playback transitions', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pear-audio-playback-'));
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-playback-'));
   try {
     const session = new SessionStore(join(dir, 'state.json'));
     session.addTrack(track('aaaaaaaaaaa', 'One'));

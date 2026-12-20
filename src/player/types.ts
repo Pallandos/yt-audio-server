@@ -13,8 +13,3 @@ export interface PlayerState {
   isPlaying: boolean;
   updatedAt: string;
 }
-
-export interface PersistedState {
-  queue: Track[];
-  currentIndex: number;
-}

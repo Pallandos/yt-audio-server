@@ -3,7 +3,7 @@ import type { WebPoSignalOutput } from 'bgutils-js/shared-types';
 import { buildURL, getHeaders } from 'bgutils-js/utils';
 import { WebPoMinter } from 'bgutils-js/webpo';
 import { Window } from 'happy-dom';
-import { Platform, type Innertube, type Types } from 'youtubei.js';
+import { Platform, type Types } from 'youtubei.js';
 
 import type { Config } from '../config.js';
 import { errorMessage } from '../errors.js';
@@ -28,30 +28,81 @@ Platform.shim.eval = (
 
 const REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 
+interface SavedGlobals {
+  hadWindow: boolean;
+  windowValue: unknown;
+  hadDocument: boolean;
+  documentValue: unknown;
+}
+
+let managedWindow: Window | null = null;
+let originalGlobals: SavedGlobals | null = null;
+let creationChain: Promise<unknown> = Promise.resolve();
+
+function captureGlobals(): SavedGlobals {
+  const target = globalThis as Record<string, unknown>;
+  return {
+    hadWindow: Object.prototype.hasOwnProperty.call(target, 'window'),
+    windowValue: target.window,
+    hadDocument: Object.prototype.hasOwnProperty.call(target, 'document'),
+    documentValue: target.document,
+  };
+}
+
+function applyGlobals(window: Window | null, saved: SavedGlobals | null): void {
+  const target = globalThis as Record<string, unknown>;
+  if (window) {
+    target.window = window;
+    target.document = window.document;
+    return;
+  }
+  if (!saved) return;
+  if (saved.hadWindow) target.window = saved.windowValue;
+  else delete target.window;
+  if (saved.hadDocument) target.document = saved.documentValue;
+  else delete target.document;
+}
+
+function safeCloseWindow(window: Window | null): void {
+  if (!window) return;
+  try {
+    window.close();
+  } catch {
+    // ignore happy-dom close failures
+  }
+}
+
+/**
+ * Restores globalThis.window/document to whatever existed before the managed
+ * BotGuard window was installed. Minting only works while the active window
+ * stays installed, so this is called on minter refresh, failure and shutdown.
+ */
+export function disposePoTokenGlobals(): void {
+  if (!managedWindow && !originalGlobals) return;
+  safeCloseWindow(managedWindow);
+  managedWindow = null;
+  applyGlobals(null, originalGlobals);
+  originalGlobals = null;
+}
+
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Creates a WebPo minter with BotGuard. The challenge occasionally returns
- * no minter callback, so each attempt creates a fresh challenge until one
- * works. The returned minter can mint both session-bound (visitorData) and
- * playback-bound (videoId) tokens.
- *
- * The happy-dom window used while creating the minter is intentionally left on
- * globalThis: the generated minter calls back into that window environment
- * every time it mints a token.
- */
-export async function createPoTokenMinter(
-  _yt: Innertube,
+async function createMinterAttempts(
   config: Config,
 ): Promise<WebPoMinter> {
   const fetchFunction: typeof fetch = (input, init) => fetch(input, init);
-  const previousWindow = (globalThis as Record<string, unknown>).window;
-  const previousDocument = (globalThis as Record<string, unknown>).document;
+  const globalsBeforeCall = captureGlobals();
   let lastError: unknown;
+  let attemptWindow: Window | null = null;
 
   for (let attempt = 1; attempt <= config.poTokenAttempts; attempt++) {
+    // Close a previous failed attempt's window before installing a new one,
+    // but keep the original globals snapshot for restoration on failure.
+    safeCloseWindow(attemptWindow);
+    attemptWindow = null;
+
     try {
       const window = new Window({
         width: 1100,
@@ -59,10 +110,8 @@ export async function createPoTokenMinter(
         console,
         settings: { enableIframePageLoading: true },
       });
-      Object.assign(globalThis, {
-        window,
-        document: window.document,
-      });
+      attemptWindow = window;
+      applyGlobals(window, null);
 
       const challenge = await getChallenge({
         requestKey: REQUEST_KEY,
@@ -122,7 +171,7 @@ export async function createPoTokenMinter(
         continue;
       }
 
-      return await WebPoMinter.create(
+      const minter = await WebPoMinter.create(
         {
           integrityToken,
           estimatedTtlSecs,
@@ -131,26 +180,65 @@ export async function createPoTokenMinter(
         },
         webPoSignalOutput,
       );
+
+      // Success: keep this window installed for repeated mints, replace any
+      // previously active managed window, and remember the true original
+      // globals for later disposal.
+      if (!originalGlobals) originalGlobals = globalsBeforeCall;
+      const previousManaged = managedWindow;
+      managedWindow = window;
+      attemptWindow = null;
+      if (previousManaged && previousManaged !== window) {
+        safeCloseWindow(previousManaged);
+      }
+      return minter;
     } catch (error) {
       lastError = error;
+      // Restore the globals from before this call on failure; a previous
+      // successful minter (if any) keeps working with its own window.
+      safeCloseWindow(attemptWindow);
+      attemptWindow = null;
+      applyGlobals(
+        managedWindow,
+        managedWindow ? null : (originalGlobals ?? globalsBeforeCall),
+      );
       if (attempt < config.poTokenAttempts) {
         await sleep(Math.min(250 * attempt, 1000));
       }
     }
   }
 
-  if (previousWindow === undefined) {
-    delete (globalThis as Record<string, unknown>).window;
-  } else {
-    (globalThis as Record<string, unknown>).window = previousWindow;
+  // All attempts failed: make sure no failed attempt window is left behind.
+  if (!managedWindow) {
+    applyGlobals(null, originalGlobals ?? globalsBeforeCall);
+    originalGlobals = null;
   }
-  if (previousDocument === undefined) {
-    delete (globalThis as Record<string, unknown>).document;
-  } else {
-    (globalThis as Record<string, unknown>).document = previousDocument;
-  }
-
   throw new Error(
     `Could not generate PoToken minter after ${config.poTokenAttempts} attempts: ${errorMessage(lastError)}`,
   );
+}
+
+/**
+ * Creates a WebPo minter with BotGuard. The challenge occasionally returns
+ * no minter callback, so each attempt creates a fresh challenge until one
+ * works. The returned minter can mint both session-bound (visitorData) and
+ * playback-bound (videoId) tokens.
+ *
+ * The happy-dom window is kept installed on globalThis while the minter is
+ * active because the generated minter calls back into that environment every
+ * time it mints a token. Creation calls are serialized so overlapping calls
+ * cannot swap the global window out from under each other.
+ */
+export function createPoTokenMinter(
+  config: Config,
+): Promise<WebPoMinter> {
+  const run = creationChain.then(
+    () => createMinterAttempts(config),
+    () => createMinterAttempts(config),
+  );
+  creationChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
