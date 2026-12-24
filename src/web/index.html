@@ -87,14 +87,21 @@
           <input
             id="searchInput"
             type="search"
-            placeholder="Song, artist, album…"
+            placeholder="Songs, albums, playlists, artists…"
             autocomplete="off"
             required
           />
           <button type="submit" class="btn primary">Search</button>
         </form>
-        <div id="searchResults" class="results"></div>
-        <div class="search-footer">
+        <div id="searchTabs" class="search-tabs" role="tablist" aria-label="Search result type">
+          <button type="button" class="search-tab" data-search-type="song" role="tab" aria-selected="true">Songs</button>
+          <button type="button" class="search-tab" data-search-type="album" role="tab" aria-selected="false">Albums</button>
+          <button type="button" class="search-tab" data-search-type="playlist" role="tab" aria-selected="false">Playlists</button>
+          <button type="button" class="search-tab" data-search-type="artist" role="tab" aria-selected="false">Artists</button>
+        </div>
+        <div id="searchDetail" class="search-detail" hidden></div>
+        <div id="searchResults" class="results" role="tabpanel"></div>
+        <div id="searchFooter" class="search-footer">
           <span id="searchStatus" class="muted small" aria-live="polite"></span>
           <button id="btnLoadMore" type="button" class="btn small secondary" hidden>
             Load more

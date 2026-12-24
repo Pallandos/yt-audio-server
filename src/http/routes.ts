@@ -4,9 +4,21 @@ import type { ZodType } from 'zod';
 import { AppError, errorMessage } from '../errors.js';
 import type { AppContext } from '../context.js';
 import type { Track } from '../player/types.js';
-import { getTrackInfo, searchTracksPage } from '../youtube/search.js';
+import {
+  MAX_COLLECTION_QUEUE_TRACKS,
+  getAlbumDetails,
+  getArtistDetails,
+  getPlaylistDetails,
+  resolveCollectionTracks,
+} from '../youtube/collections.js';
+import {
+  getTrackInfo,
+  searchEntitiesPage,
+  searchTracksPage,
+} from '../youtube/search.js';
 import {
   addQueueBodySchema,
+  collectionBodySchema,
   formatZodError,
   indexParamSchema,
   isValidVideoId,
@@ -146,19 +158,90 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
       searchQuerySchema,
       {
         q: c.req.query('q') ?? '',
+        type: c.req.query('type') || undefined,
         continuation: c.req.query('continuation') || undefined,
         limit: c.req.query('limit') || undefined,
       },
       'BAD_QUERY',
     );
     const yt = await requireYt(ctx);
-    const { results, continuation } = await searchTracksPage(yt, parsed.q, {
+    if (parsed.type === 'song') {
+      const { results, continuation } = await searchTracksPage(yt, parsed.q, {
+        continuation: parsed.continuation,
+        limit: parsed.limit,
+        signal: c.req.raw.signal,
+        cacheTtlMs: ctx.config.searchCacheTtlMs,
+      });
+      return jsonResponse({ results, ...(continuation ? { continuation } : {}) });
+    }
+    const { results, continuation } = await searchEntitiesPage(yt, parsed.q, {
+      type: parsed.type,
       continuation: parsed.continuation,
       limit: parsed.limit,
       signal: c.req.raw.signal,
       cacheTtlMs: ctx.config.searchCacheTtlMs,
     });
     return jsonResponse({ results, ...(continuation ? { continuation } : {}) });
+  });
+
+  app.get('/api/albums/:id', async (c) => {
+    const yt = await requireYt(ctx);
+    const details = await getAlbumDetails(yt, c.req.param('id'), {
+      signal: c.req.raw.signal,
+      cacheTtlMs: ctx.config.searchCacheTtlMs,
+    });
+    return jsonResponse(details);
+  });
+
+  app.get('/api/playlists/:id', async (c) => {
+    const yt = await requireYt(ctx);
+    const details = await getPlaylistDetails(yt, c.req.param('id'), {
+      continuation: c.req.query('continuation') || undefined,
+      signal: c.req.raw.signal,
+      cacheTtlMs: ctx.config.searchCacheTtlMs,
+    });
+    return jsonResponse(details);
+  });
+
+  app.get('/api/artists/:id', async (c) => {
+    const yt = await requireYt(ctx);
+    const details = await getArtistDetails(yt, c.req.param('id'), {
+      signal: c.req.raw.signal,
+      cacheTtlMs: ctx.config.searchCacheTtlMs,
+    });
+    return jsonResponse(details);
+  });
+
+  app.post('/api/queue/collection', async (c) => {
+    const body = parseWithSchema(
+      collectionBodySchema,
+      await readJsonObject(c.req.raw),
+      'BAD_COLLECTION',
+    );
+    const yt = await requireYt(ctx);
+    const { tracks, truncated } = await resolveCollectionTracks(
+      yt,
+      body.type,
+      body.id,
+      {
+        signal: c.req.raw.signal,
+        maxTracks: MAX_COLLECTION_QUEUE_TRACKS,
+      },
+    );
+    if (tracks.length === 0) {
+      throw new AppError(
+        422,
+        'Collection has no playable tracks',
+        'EMPTY_COLLECTION',
+      );
+    }
+    const state = ctx.session.addTracks(tracks, { playNow: body.playNow === true });
+    return jsonResponse({
+      ...state,
+      currentTrack: ctx.session.getCurrentTrack() ?? null,
+      addedCount: tracks.length,
+      truncated,
+    });
   });
 
   app.post('/api/queue', async (c) => {

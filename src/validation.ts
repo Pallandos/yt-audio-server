@@ -86,11 +86,40 @@ export const playBodySchema = z.object({
   index: z.number().int().optional(),
 });
 
+export const searchTypeSchema = z.enum(['song', 'album', 'playlist', 'artist']);
+export const collectionTypeSchema = z.enum(['album', 'playlist', 'artist']);
+
 export const searchQuerySchema = z.object({
   q: z.string().trim().min(1, 'Search query is required').max(200, 'Search query is too long'),
+  type: searchTypeSchema.default('song'),
   continuation: z.string().trim().min(1).max(200).optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 });
+
+export const collectionBodySchema = z.object({
+  type: collectionTypeSchema,
+  id: z.string().trim().min(1, 'Collection id is required').max(200),
+  playNow: z.boolean().optional(),
+});
+
+const ALBUM_ID_PATTERN = /^MPR[A-Za-z0-9_-]{4,96}$/;
+const ARTIST_ID_PATTERN = /^UC[A-Za-z0-9_-]{10,64}$/;
+const PLAYLIST_ID_PATTERN = /^[A-Za-z0-9_-]{10,120}$/;
+
+export function isValidAlbumId(value: unknown): value is string {
+  return typeof value === 'string' && ALBUM_ID_PATTERN.test(value.trim());
+}
+
+export function isValidArtistId(value: unknown): value is string {
+  return typeof value === 'string' && ARTIST_ID_PATTERN.test(value.trim());
+}
+
+export function normalizePlaylistId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  let id = value.trim();
+  if (id.startsWith('VL')) id = id.slice(2);
+  return PLAYLIST_ID_PATTERN.test(id) ? id : null;
+}
 
 export const indexParamSchema = z.coerce.number().int().min(0);
 

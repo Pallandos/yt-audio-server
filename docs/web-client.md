@@ -17,11 +17,13 @@ from source with `tsx`. Static files are sent with `Cache-Control: no-cache`.
 
 - `src/web/index.html`: page structure — top bar with health pill, player card
   (now playing artwork/meta, `<audio controls preload="metadata">`, Prev/Play/
-  Next/Clear controls, hint), search card (form + results), queue card (count +
-  list). Element ids are used directly by `app.js` (`audio`, `searchForm`,
-  `searchInput`, `searchResults`, `queueList`, `queueCount`, `currentTitle`,
-  `currentArtists`, `currentAlbum`, `currentThumb`, `artPlaceholder`, `btnPrev`,
-  `btnNext`, `btnToggle`, `btnClear`, `hint`, `health`).
+  Next/Clear controls, hint), search card (form, type tabs, detail view, results
+  and footer), queue card (count + list). Element ids are used directly by
+  `app.js` (`audio`, `searchForm`, `searchInput`, `searchTabs`, `searchDetail`,
+  `searchResults`, `searchFooter`, `searchStatus`, `queueList`, `queueCount`,
+  `currentTitle`, `currentArtists`, `currentAlbum`, `currentThumb`,
+  `artPlaceholder`, `btnPrev`, `btnNext`, `btnToggle`, `btnClear`, `hint`,
+  `health`).
 - `src/web/app.js`: auth, API wrapper, state rendering, audio sync, SSE and
   polling, event handlers.
 - `src/web/style.css`: dark theme via `:root` custom properties (`--bg`,
@@ -75,11 +77,24 @@ Browser audio events are reported back:
 
 ## Search, queue and controls
 
-- Submitting the search form calls `GET /api/search?q=...`, shows
+- Submitting the search form calls `GET /api/search?q=...&type=...`, shows
   "Searching…", aborts the previous in-flight search request via
   `AbortController`, and ignores late/aborted results. Results render with a
   display-sized thumbnail, title, artists/album/duration, Add and Play
   buttons, or an error/empty message.
+- Search type tabs (Songs, Albums, Playlists, Artists) switch the same query
+  between `type` values. Results and continuation tokens are cached per type
+  so returning to a tab or backing out of a detail view does not refetch.
+  Albums, playlists and artists render summary rows with an **Open** button.
+- Opening a collection calls `GET /api/albums/:id`, `/api/playlists/:id` or
+  `/api/artists/:id` and replaces the results list with a detail view (Back
+  restores the previous DOM results). The detail header shows artwork, title,
+  metadata and **Add all** / **Play all** (artist pages label these "Add top
+  songs" / "Play top songs"); track rows reuse the same Add/Play controls.
+  Playlists with a continuation show **Load more tracks**, and artist pages
+  show top songs plus album cards that open nested album details with a Back
+  stack. Add all / Play all post to `POST /api/queue/collection` and show the
+  added count; a truncated response (>500 tracks) shows a hint.
 - Add, Play, Remove, Move, Toggle, Previous, Next and Clear update the visible
   queue/audio optimistically and reconcile with the server response, rolling
   back on failure. Multi-client reconciliation is not attempted.

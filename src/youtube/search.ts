@@ -12,22 +12,23 @@ import {
 
 import { mapYouTubeError } from './errors.js';
 import {
+  cloneEntity,
+  cloneTrack,
+  mapSearchEntity,
+  mapSearchItem,
+  parseDurationSeconds,
+  type EntitySearchType,
+  type SearchEntity,
+  type SearchItemLike,
+  type SearchType,
+} from './mapping.js';
+import {
   lookupTrackInfo,
   rememberTrack,
   rememberTracks,
 } from './metadata.js';
 
-interface SearchItemLike {
-  id?: string;
-  title?: string;
-  duration?: { seconds?: number; text?: string };
-  artists?: { name?: string }[];
-  authors?: { name?: string }[];
-  author?: { name?: string };
-  album?: { name?: string } | null;
-  thumbnails?: { url?: string; width?: number }[];
-  thumbnail?: { contents?: { url?: string }[] } | null;
-}
+export { mapSearchItem, parseDurationSeconds };
 
 interface SearchPageLike {
   has_continuation?: boolean;
@@ -35,6 +36,9 @@ interface SearchPageLike {
   contents?: { contents?: unknown } | unknown[];
   songs?: { contents?: unknown };
   videos?: { contents?: unknown };
+  albums?: { contents?: unknown };
+  playlists?: { contents?: unknown };
+  artists?: { contents?: unknown };
 }
 
 const CONTINUATION_TTL_MS = 10 * 60_000;
@@ -44,6 +48,7 @@ const SEARCH_CACHE_MAX_ENTRIES = 100;
 
 interface StoredContinuation {
   page: SearchPageLike;
+  type: SearchType;
   createdAt: number;
 }
 
@@ -62,25 +67,38 @@ function pruneContinuations(now = Date.now()): void {
   }
 }
 
-function storeContinuation(page: SearchPageLike): string | undefined {
+function storeContinuation(
+  page: SearchPageLike,
+  type: SearchType,
+): string | undefined {
   if (!page.has_continuation || typeof page.getContinuation !== 'function') {
     return undefined;
   }
   pruneContinuations();
   const id = randomUUID().replace(/-/g, '').slice(0, 24);
-  continuations.set(id, { page, createdAt: Date.now() });
+  continuations.set(id, { page, type, createdAt: Date.now() });
   return id;
 }
 
-interface CachedSearchResult {
-  result: SearchPageResult;
+interface CachedSearchResult<T> {
+  result: SearchPageResult<T>;
   expiresAt: number;
 }
 
-class SearchResultCache {
-  readonly #entries = new Map<string, CachedSearchResult>();
+interface PrunableCache {
+  prune(now: number): void;
+  clear(): void;
+}
 
-  get(key: string, now: number): SearchPageResult | undefined {
+class SearchResultCache<T> implements PrunableCache {
+  readonly #entries = new Map<string, CachedSearchResult<T>>();
+  readonly #cloneResult: (result: SearchPageResult<T>) => SearchPageResult<T>;
+
+  constructor(cloneResult: (result: SearchPageResult<T>) => SearchPageResult<T>) {
+    this.#cloneResult = cloneResult;
+  }
+
+  get(key: string, now: number): SearchPageResult<T> | undefined {
     const entry = this.#entries.get(key);
     if (!entry) return undefined;
     if (now >= entry.expiresAt) {
@@ -90,14 +108,19 @@ class SearchResultCache {
     // Refresh LRU recency.
     this.#entries.delete(key);
     this.#entries.set(key, entry);
-    return cloneResult(entry.result);
+    return this.#cloneResult(entry.result);
   }
 
-  set(key: string, result: SearchPageResult, ttlMs: number, now: number): void {
+  set(
+    key: string,
+    result: SearchPageResult<T>,
+    ttlMs: number,
+    now: number,
+  ): void {
     if (ttlMs <= 0) return;
     this.#entries.delete(key);
     this.#entries.set(key, {
-      result: cloneResult(result),
+      result: this.#cloneResult(result),
       expiresAt: now + ttlMs,
     });
     while (this.#entries.size > SEARCH_CACHE_MAX_ENTRIES) {
@@ -124,29 +147,32 @@ class SearchResultCache {
 }
 
 interface SearchRuntimeState {
-  results: SearchResultCache;
-  inflight: Map<string, Promise<SearchPageResult>>;
+  songs: SearchResultCache<Track>;
+  entities: SearchResultCache<SearchEntity>;
+  inflight: Map<string, Promise<unknown>>;
 }
 
 const searchStates = new WeakMap<object, SearchRuntimeState>();
-const searchCaches = new Set<SearchResultCache>();
+const searchCaches = new Set<PrunableCache>();
 
 function searchStateFor(yt: object): SearchRuntimeState {
   let state = searchStates.get(yt);
   if (!state) {
-    const results = new SearchResultCache();
-    state = { results, inflight: new Map() };
+    const songs = new SearchResultCache<Track>(cloneTrackResult);
+    const entities = new SearchResultCache<SearchEntity>(cloneEntityResult);
+    state = { songs, entities, inflight: new Map() };
     searchStates.set(yt, state);
-    searchCaches.add(results);
+    searchCaches.add(songs);
+    searchCaches.add(entities);
   }
   return state;
 }
 
-function abortError(): AppError {
-  return new AppError(499, 'Search cancelled', 'REQUEST_ABORTED');
+export function abortError(message = 'Request cancelled'): AppError {
+  return new AppError(499, message, 'REQUEST_ABORTED');
 }
 
-function awaitAbortable<T>(
+export function awaitAbortable<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
 ): Promise<T> {
@@ -172,88 +198,54 @@ function awaitAbortable<T>(
   });
 }
 
-function cloneTrack(track: Track): Track {
-  return { ...track, artists: [...track.artists] };
-}
-
-function cloneResult(result: SearchPageResult): SearchPageResult {
+function cloneTrackResult(
+  result: SearchPageResult<Track>,
+): SearchPageResult<Track> {
   return {
     results: result.results.map(cloneTrack),
     ...(result.continuation ? { continuation: result.continuation } : {}),
   };
 }
 
-function pickThumbnail(item: SearchItemLike): string | undefined {
-  const candidates = (item.thumbnails ?? [])
-    .filter((thumb) => Boolean(thumb?.url))
-    .sort((a, b) => (b.width ?? 0) - (a.width ?? 0));
-  const direct = candidates[0]?.url;
-  if (direct) return direct;
-  return item.thumbnail?.contents?.find((thumb) => thumb?.url)?.url;
-}
-
-export function parseDurationSeconds(
-  duration: { seconds?: number; text?: string } | undefined,
-): number {
-  if (duration) {
-    if (
-      typeof duration.seconds === 'number' &&
-      Number.isFinite(duration.seconds)
-    ) {
-      return Math.max(0, Math.round(duration.seconds));
-    }
-    if (typeof duration.text === 'string') {
-      const parts = duration.text.trim().split(':').map(Number);
-      if (
-        parts.length >= 2 &&
-        parts.length <= 3 &&
-        parts.every((part) => Number.isFinite(part) && part >= 0)
-      ) {
-        return Math.max(
-          0,
-          Math.round(parts.reduce((total, part) => total * 60 + part, 0)),
-        );
-      }
-    }
-  }
-  return 0;
-}
-
-export function mapSearchItem(item: SearchItemLike): Track | null {
-  if (!item || typeof item !== 'object') return null;
-  const videoId = typeof item.id === 'string' ? item.id.trim() : item.id;
-  if (!isValidVideoId(videoId)) return null;
-  const title = typeof item.title === 'string' ? item.title.trim() : '';
-  if (!title) return null;
-
-  const artists = (item.artists ?? item.authors ?? [])
-    .map((artist) => artist?.name?.trim())
-    .filter((name): name is string => Boolean(name));
-
-  if (artists.length === 0 && item.author?.name?.trim()) {
-    artists.push(item.author.name.trim());
-  }
-
+function cloneEntityResult(
+  result: SearchPageResult<SearchEntity>,
+): SearchPageResult<SearchEntity> {
   return {
-    videoId: videoId as string,
-    title,
-    artists: artists.length > 0 ? artists : ['Unknown artist'],
-    album: item.album?.name?.trim() || null,
-    duration: parseDurationSeconds(item.duration),
-    thumbnail: pickThumbnail(item) ?? null,
+    results: result.results.map(cloneEntity),
+    ...(result.continuation ? { continuation: result.continuation } : {}),
   };
 }
 
 function mapItems(items: unknown, limit: number): Track[] {
   if (!Array.isArray(items)) return [];
   return (items as SearchItemLike[])
-    .map(mapSearchItem)
+    .map((item) => mapSearchItem(item))
     .filter((track): track is Track => track !== null)
     .slice(0, limit);
 }
 
-export interface SearchPageResult {
-  results: Track[];
+function mapEntityItems(
+  items: unknown,
+  limit: number,
+  type: EntitySearchType,
+): SearchEntity[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const results: SearchEntity[] = [];
+  for (const item of items as SearchItemLike[]) {
+    const entity = mapSearchEntity(item, type);
+    if (!entity) continue;
+    const key = `${entity.type}:${entity.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(entity);
+    if (results.length >= limit) break;
+  }
+  return results;
+}
+
+export interface SearchPageResult<T = Track> {
+  results: T[];
   continuation?: string;
 }
 
@@ -265,37 +257,129 @@ export interface SearchPageOptions {
   cacheTtlMs?: number;
 }
 
+function entityShelfContents(
+  page: SearchPageLike,
+  type: EntitySearchType,
+): unknown {
+  if (type === 'album') return page.albums?.contents ?? [];
+  if (type === 'playlist') return page.playlists?.contents ?? [];
+  return page.artists?.contents ?? [];
+}
+
+async function runCachedSearch<T>(
+  state: SearchRuntimeState,
+  cache: SearchResultCache<T>,
+  cacheKey: string,
+  signal: AbortSignal | undefined,
+  ttlMs: number,
+  cloneResult: (result: SearchPageResult<T>) => SearchPageResult<T>,
+  loader: () => Promise<SearchPageResult<T>>,
+): Promise<SearchPageResult<T>> {
+  const now = Date.now();
+  const cached = cache.get(cacheKey, now);
+  if (cached) return cached;
+
+  let inflight = state.inflight.get(cacheKey) as
+    | Promise<SearchPageResult<T>>
+    | undefined;
+  if (!inflight) {
+    const promise = loader();
+    promise.catch(() => undefined);
+    state.inflight.set(cacheKey, promise);
+    void promise.then(
+      (result) => {
+        cache.set(cacheKey, result, ttlMs, Date.now());
+      },
+      () => undefined,
+    );
+    void promise.finally(() => {
+      if (state.inflight.get(cacheKey) === promise) {
+        state.inflight.delete(cacheKey);
+      }
+    });
+    inflight = promise;
+  }
+
+  return cloneResult(await awaitAbortable(inflight, signal));
+}
+
+async function loadContinuation<T>(
+  ytKey: object,
+  continuation: string,
+  type: SearchType,
+  limit: number,
+  signal: AbortSignal | undefined,
+  map: (rawItems: unknown, limit: number) => T[],
+): Promise<SearchPageResult<T>> {
+  pruneContinuations();
+  const stored = continuations.get(continuation);
+  if (
+    !stored ||
+    stored.type !== type ||
+    typeof stored.page.getContinuation !== 'function'
+  ) {
+    throw new AppError(
+      400,
+      'Search continuation expired or is invalid',
+      'BAD_CONTINUATION',
+    );
+  }
+  const nextPage = await awaitAbortable(stored.page.getContinuation(), signal);
+  const nextContents = nextPage.contents;
+  const rawItems = Array.isArray(nextContents)
+    ? nextContents
+    : nextContents?.contents;
+  const results = map(rawItems, limit);
+  if (type === 'song') {
+    rememberTracks(ytKey, results as unknown as Track[]);
+  }
+  const nextContinuation = storeContinuation(nextPage, type);
+  return {
+    results,
+    ...(nextContinuation ? { continuation: nextContinuation } : {}),
+  };
+}
+
 async function performInitialSearch(
   yt: Innertube,
   ytKey: object,
   query: string,
   limit: number,
-): Promise<SearchPageResult> {
-  try {
-    let result = (await yt.music.search(query, {
-      type: 'song',
+): Promise<SearchPageResult<Track>> {
+  let result = (await yt.music.search(query, {
+    type: 'song',
+  })) as unknown as SearchPageLike;
+  let items = (result.songs?.contents ?? []) as unknown;
+
+  if (!Array.isArray(items) || items.length === 0) {
+    result = (await yt.music.search(query, {
+      type: 'video',
     })) as unknown as SearchPageLike;
-    let items = (result.songs?.contents ?? []) as unknown as SearchItemLike[];
-
-    if (items.length === 0) {
-      result = (await yt.music.search(query, {
-        type: 'video',
-      })) as unknown as SearchPageLike;
-      items = (result.videos?.contents ?? []) as unknown as SearchItemLike[];
-    }
-
-    const results = mapItems(items, limit);
-    rememberTracks(ytKey, results);
-    const continuation = storeContinuation(result);
-    return { results, ...(continuation ? { continuation } : {}) };
-  } catch (error) {
-    if (error instanceof AppError) throw error;
-    throw mapYouTubeError(
-      error,
-      'YT_SEARCH_FAILED',
-      'YouTube Music search failed',
-    );
+    items = result.videos?.contents ?? [];
   }
+
+  const results = mapItems(items, limit);
+  rememberTracks(ytKey, results);
+  const continuation = storeContinuation(result, 'song');
+  return { results, ...(continuation ? { continuation } : {}) };
+}
+
+async function performInitialEntitySearch(
+  yt: Innertube,
+  query: string,
+  type: EntitySearchType,
+  limit: number,
+): Promise<SearchPageResult<SearchEntity>> {
+  const result = (await yt.music.search(query, {
+    type,
+  })) as unknown as SearchPageLike;
+  const results = mapEntityItems(
+    entityShelfContents(result, type),
+    limit,
+    type,
+  );
+  const continuation = storeContinuation(result, type);
+  return { results, ...(continuation ? { continuation } : {}) };
 }
 
 /**
@@ -307,11 +391,12 @@ export async function searchTracksPage(
   yt: Innertube,
   query: string,
   options: SearchPageOptions = {},
-): Promise<SearchPageResult> {
+): Promise<SearchPageResult<Track>> {
   const parsed = searchQuerySchema.safeParse({
     q: query,
     continuation: options.continuation,
     limit: options.limit,
+    type: 'song',
   });
   if (!parsed.success) {
     throw new AppError(400, formatZodError(parsed.error), 'BAD_QUERY');
@@ -323,54 +408,89 @@ export async function searchTracksPage(
 
   try {
     if (parsed.data.continuation) {
-      pruneContinuations();
-      const stored = continuations.get(parsed.data.continuation);
-      if (!stored || typeof stored.page.getContinuation !== 'function') {
-        throw new AppError(
-          400,
-          'Search continuation expired or is invalid',
-          'BAD_CONTINUATION',
-        );
-      }
-      const nextPage = await awaitAbortable(stored.page.getContinuation(), signal);
-      const nextContents = nextPage.contents;
-      const rawItems = Array.isArray(nextContents)
-        ? nextContents
-        : nextContents?.contents;
-      const results = mapItems(rawItems, limit);
-      rememberTracks(yt as object, results);
-      const continuation = storeContinuation(nextPage);
-      return { results, ...(continuation ? { continuation } : {}) };
+      return await loadContinuation<Track>(
+        yt as object,
+        parsed.data.continuation,
+        'song',
+        limit,
+        signal,
+        (rawItems, pageLimit) => mapItems(rawItems, pageLimit),
+      );
     }
 
     const ytKey = yt as object;
     const state = searchStateFor(ytKey);
-    const now = Date.now();
-    const cacheKey = `${trimmed}\u0000${limit}`;
-    const cached = state.results.get(cacheKey, now);
-    if (cached) return cached;
+    const cacheKey = `song\u0000${trimmed}\u0000${limit}`;
+    return await runCachedSearch(
+      state,
+      state.songs,
+      cacheKey,
+      signal,
+      options.cacheTtlMs ?? DEFAULT_SEARCH_CACHE_TTL_MS,
+      cloneTrackResult,
+      () => performInitialSearch(yt, ytKey, trimmed, limit),
+    );
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw mapYouTubeError(
+      error,
+      'YT_SEARCH_FAILED',
+      'YouTube Music search failed',
+    );
+  }
+}
 
-    let inflight = state.inflight.get(cacheKey);
-    if (!inflight) {
-      const promise = performInitialSearch(yt, ytKey, trimmed, limit);
-      promise.catch(() => undefined);
-      state.inflight.set(cacheKey, promise);
-      const ttlMs = options.cacheTtlMs ?? DEFAULT_SEARCH_CACHE_TTL_MS;
-      void promise.then(
-        (result) => {
-          state.results.set(cacheKey, result, ttlMs, Date.now());
-        },
-        () => undefined,
+/**
+ * Searches YouTube Music albums, playlists or artists. Results are normalized
+ * summaries that can be opened through the collection detail endpoints.
+ */
+export async function searchEntitiesPage(
+  yt: Innertube,
+  query: string,
+  options: SearchPageOptions & { type: EntitySearchType },
+): Promise<SearchPageResult<SearchEntity>> {
+  const parsed = searchQuerySchema.safeParse({
+    q: query,
+    continuation: options.continuation,
+    limit: options.limit,
+    type: options.type,
+  });
+  if (!parsed.success) {
+    throw new AppError(400, formatZodError(parsed.error), 'BAD_QUERY');
+  }
+  if (parsed.data.type === 'song') {
+    throw new AppError(400, 'Search type must be album, playlist or artist', 'BAD_QUERY');
+  }
+  const type = parsed.data.type;
+  const trimmed = parsed.data.q;
+  const limit = parsed.data.limit ?? 25;
+  const signal = options.signal;
+  if (signal?.aborted) throw abortError();
+
+  try {
+    if (parsed.data.continuation) {
+      return await loadContinuation<SearchEntity>(
+        yt as object,
+        parsed.data.continuation,
+        type,
+        limit,
+        signal,
+        (rawItems, pageLimit) => mapEntityItems(rawItems, pageLimit, type),
       );
-      void promise.finally(() => {
-        if (state.inflight.get(cacheKey) === promise) {
-          state.inflight.delete(cacheKey);
-        }
-      });
-      inflight = promise;
     }
 
-    return cloneResult(await awaitAbortable(inflight, signal));
+    const ytKey = yt as object;
+    const state = searchStateFor(ytKey);
+    const cacheKey = `${type}\u0000${trimmed}\u0000${limit}`;
+    return await runCachedSearch(
+      state,
+      state.entities,
+      cacheKey,
+      signal,
+      options.cacheTtlMs ?? DEFAULT_SEARCH_CACHE_TTL_MS,
+      cloneEntityResult,
+      () => performInitialEntitySearch(yt, trimmed, type, limit),
+    );
   } catch (error) {
     if (error instanceof AppError) throw error;
     throw mapYouTubeError(
