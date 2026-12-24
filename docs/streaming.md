@@ -80,27 +80,59 @@ Platform.shim.eval = (data, env) => {
 
 This mirrors the evaluator used by the Pear Desktop downloader plugin.
 
-## Search and track info
+## Search, collections and track info
+
+`src/youtube/mapping.ts` holds the pure normalization helpers shared by search
+and collection endpoints:
+
+- `mapSearchItem` accepts a valid 11-character `id` and non-empty title,
+  derives artists from `artists`, `authors` or `author`, defaults artists to
+  `['Unknown artist']`, picks the widest thumbnail (including array-shaped
+  `MusicTwoRowItem` thumbnails), reads `album?.name`, and rounds duration
+  seconds. Optional defaults fill in album artist/album/title/thumbnail for
+  album track rows.
+- `mapAlbumSearchItem`, `mapPlaylistSearchItem` and `mapArtistSearchItem`
+  normalize filtered-search summaries (IDs validated, playlist `VL` browse
+  prefix stripped, artist subtitle cleaned).
+- `pickThumbnail`, `textValue`, `parseDurationSeconds`, `cloneTrack` and
+  `cloneEntity` support both youtubei.js parser nodes and plain test fixtures.
 
 `src/youtube/search.ts`:
 
-- `searchTracks(yt, query)` validates the trimmed query (required, max 200
-  chars), calls `yt.music.search(query, { type: 'song' })`, and falls back to
-  `{ type: 'video' }` if no songs are returned. Results are normalized to
-  `Track` items and capped at 25. Failures become `502 YT_SEARCH_FAILED`.
-  Initial queries are cached briefly per runtime/limit with shared in-flight
-  requests (`SEARCH_CACHE_TTL_MS`, bounded entries); search metadata is reused
-  for queue insertion via `src/youtube/metadata.ts` when still valid. Search
-  requests accept an abort signal so cancelled client requests stop waiting and
-  are not cached from an aborted caller.
-- `mapSearchItem` accepts a valid 11-character `id` and non-empty title,
-  derives artists from `artists`, `authors`, or `author`, defaults artists to
-  `['Unknown artist']`, picks the widest thumbnail, reads `album?.name`, and
-  rounds duration seconds.
+- `searchTracksPage(yt, query, options)` validates the trimmed query (required,
+  max 200 chars), calls `yt.music.search(query, { type: 'song' })`, and falls
+  back to `{ type: 'video' }` if no songs are returned. Results are normalized
+  to `Track` items and capped at 25. Failures become `502 YT_SEARCH_FAILED`.
+- `searchEntitiesPage(yt, query, { type })` calls `yt.music.search` with
+  `album`, `playlist` or `artist`, reads the matching shelf and maps summaries
+  with the helpers above. It rejects the `song` type.
+- Initial queries are cached briefly per runtime/type/limit with shared
+  in-flight requests (`SEARCH_CACHE_TTL_MS`, bounded entries); search metadata
+  is reused for queue insertion via `src/youtube/metadata.ts` when still valid.
+  Continuation tokens are opaque, bounded and type-scoped; a mismatched token
+  returns `BAD_CONTINUATION`. Requests accept an abort signal so cancelled
+  client requests stop waiting.
 - `getTrackInfo(yt, videoId)` validates the id and calls `yt.music.getInfo`,
   reading `basic_info` (title required, author, duration, widest thumbnail).
   Missing title maps to `404 TRACK_NOT_FOUND`; failures map to
   `502 YT_INFO_FAILED`.
+
+`src/youtube/collections.ts`:
+
+- `getAlbumDetails(yt, id)`, `getPlaylistDetails(yt, id, { continuation })`
+  and `getArtistDetails(yt, id)` validate IDs and normalize headers/tracks.
+  Album tracks inherit the album title, artists and artwork; playlist tracks
+  use their own metadata and continuation pages carry the original playlist
+  summary. Artist details combine `getAllSongs()` (falling back to the "Top
+  songs" shelf) with album/single cards parsed from carousel sections.
+- Initial detail pages are briefly cached per runtime (`SEARCH_CACHE_TTL_MS`)
+  with in-flight deduplication. Playlist continuations are stored in a bounded
+  10-minute token map scoped to the playlist ID.
+- `resolveCollectionTracks(yt, type, id, { maxTracks })` expands an album,
+  playlist (following all continuation pages, bounded to 50 pages) or artist
+  top songs and returns tracks plus a `truncated` flag. Queue collection adds
+  cap this at 500 tracks. Upstream failures map to
+  `502 YT_COLLECTION_FAILED`.
 
 ## Audio format selection
 

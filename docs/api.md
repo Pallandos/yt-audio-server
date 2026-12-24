@@ -40,12 +40,14 @@ and return HTTP 500 with code `INTERNAL_ERROR` and message
 Codes currently in use:
 
 - `UNAUTHORIZED` (401)
-- `BAD_JSON`, `BAD_INDEX`, `BAD_TRACK`, `BAD_QUERY`, `BAD_VIDEO_ID` (400)
+- `BAD_JSON`, `BAD_INDEX`, `BAD_TRACK`, `BAD_QUERY`, `BAD_VIDEO_ID`,
+  `BAD_COLLECTION`, `BAD_COLLECTION_ID`, `BAD_CONTINUATION` (400)
 - `TRACK_NOT_FOUND` (404)
-- `TRACK_NOT_PLAYABLE`, `NO_AUDIO_FORMAT` (422)
+- `TRACK_NOT_PLAYABLE`, `NO_AUDIO_FORMAT`, `EMPTY_COLLECTION` (422)
 - `YT_UNAVAILABLE` (503)
-- `YT_SEARCH_FAILED`, `YT_INFO_FAILED`, `DECIPHER_FAILED`, `UPSTREAM_FAILED`,
-  `UPSTREAM_EMPTY`, `TRANSCODE_FAILED` (502)
+- `YT_SEARCH_FAILED`, `YT_INFO_FAILED`, `YT_COLLECTION_FAILED`,
+  `DECIPHER_FAILED`, `UPSTREAM_FAILED`, `UPSTREAM_EMPTY`,
+  `TRANSCODE_FAILED` (502)
 - `INTERNAL_ERROR` (500)
 
 ## Endpoints
@@ -55,8 +57,12 @@ Codes currently in use:
 | `GET` | `/api/health` | Server status, YouTube init state, cookie/PoToken flags, ffmpeg availability, current track. |
 | `GET` | `/api/state` | Full player state: queue, current index/track, `isPlaying`. |
 | `GET` | `/api/queue` | Alias of `/api/state`. |
-| `GET` | `/api/search?q=...` | Search YouTube Music songs; returns normalized tracks. |
+| `GET` | `/api/search?q=...&type=...` | Search YouTube Music songs (default) or albums, playlists and artists; returns normalized results. |
+| `GET` | `/api/albums/:id` | Album metadata and tracks. |
+| `GET` | `/api/playlists/:id` | Playlist metadata, a page of tracks and an optional `continuation`. |
+| `GET` | `/api/artists/:id` | Artist metadata, top songs and album cards. |
 | `POST` | `/api/queue` | Add `{ "track": Track }` or `{ "videoId": "..." }`; optional `playNext: true`. |
+| `POST` | `/api/queue/collection` | Add or play all tracks from `{ "type": "album"\|"playlist"\|"artist", "id": "...", "playNow"?: true }`. |
 | `DELETE` | `/api/queue/:index` | Remove a queue entry. |
 | `POST` | `/api/queue/move` | Move `{ "from": n, "to": m }`. |
 | `POST` | `/api/queue/clear` | Clear the queue. |
@@ -143,13 +149,58 @@ responds to `-version`.
 
 ### Search
 
-`GET /api/search?q=QUERY`
+`GET /api/search?q=QUERY&type=song|album|playlist|artist`
 
 - `q` is trimmed and must be 1–200 characters (`400 BAD_QUERY` otherwise).
-- Result list is capped at 25 tracks.
+- `type` defaults to `song`. Any other value returns `400 BAD_QUERY`.
+- Songs request results capped at 25 tracks and keep the existing `Track`
+  shape. If no songs are returned, the server falls back to video results.
+- Albums, playlists and artists return summary objects instead of playable
+  tracks:
+
+```json
+{ "type": "album", "id": "MPREb_...", "title": "Discovery",
+  "artists": ["Daft Punk"], "year": "2001", "trackCount": null,
+  "thumbnail": "https://..." }
+```
+
+```json
+{ "type": "playlist", "id": "PL...", "title": "Daft Punk",
+  "author": "Christian Isbej", "trackCount": null,
+  "thumbnail": "https://..." }
+```
+
+```json
+{ "type": "artist", "id": "UCRr...", "title": "Daft Punk",
+  "subtitle": "72.4M monthly audience", "thumbnail": "https://..." }
+```
+
+- The response is `{ "results": [...], "continuation"?: "..." }`. Pass
+  `continuation` back to fetch the next page; continuation tokens are scoped to
+  the search type (`400 BAD_CONTINUATION` if expired, invalid or mismatched).
+- Results are cached briefly per query, type and limit; concurrent identical
+  searches share one upstream request.
 - Requires the YouTube client to be ready; initialization failure returns
   `503 YT_UNAVAILABLE`.
 - Upstream failures return `502 YT_SEARCH_FAILED`.
+
+### Collections
+
+Collection detail endpoints require the YouTube client and return
+`502 YT_COLLECTION_FAILED` for upstream failures. Invalid IDs return
+`400 BAD_COLLECTION_ID`.
+
+- `GET /api/albums/:id` — `{ "album": AlbumSummary, "tracks": Track[] }`.
+- `GET /api/playlists/:id` —
+  `{ "playlist": PlaylistSummary, "tracks": Track[], "continuation"?: "..." }`.
+  Pass `continuation` to `GET /api/playlists/:id?continuation=...` for further
+  track pages (`400 BAD_CONTINUATION` for invalid/expired tokens). Search
+  playlist IDs omit the leading `VL` browse prefix.
+- `GET /api/artists/:id` —
+  `{ "artist": ArtistSummary, "description": string|null, "tracks": Track[],
+  "albums": AlbumSummary[] }`. `tracks` contains the top songs and `albums`
+  includes albums and singles; both can be empty.
+- Album, playlist and artist detail responses are briefly cached per runtime.
 
 ### Queue mutations
 
@@ -165,6 +216,16 @@ optional `playNext: true`.
 - `playNext: true` inserts after the current track when one is selected;
   otherwise the track is appended.
 - The resulting state payload is returned.
+
+`POST /api/queue/collection` accepts
+`{ "type": "album"|"playlist"|"artist", "id": "...", "playNow"?: true }`
+(`400 BAD_COLLECTION` for an invalid body). It resolves the collection's tracks
+server-side (following playlist continuation pages, capped at 500 tracks) and
+appends them in order. With `playNow: true` the first added track is selected
+and playback starts. An empty collection returns `422 EMPTY_COLLECTION`. The
+response is the usual state payload plus `addedCount` and `truncated` (true
+when the collection exceeded the 500-track cap). Invalid IDs return
+`400 BAD_COLLECTION_ID`.
 
 `DELETE /api/queue/:index` requires a non-negative integer index (`400
 BAD_INDEX`); an out-of-range index is also `400 BAD_INDEX`.

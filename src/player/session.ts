@@ -435,6 +435,32 @@ export class SessionStore extends EventEmitter {
     return this.getState();
   }
 
+  addTracks(tracks: Track[], options?: { playNow?: boolean }): PlayerState {
+    if (!Array.isArray(tracks) || tracks.length === 0) {
+      return this.getState();
+    }
+    const clean = tracks.map((track) => normalizeTrack(track));
+    for (const track of clean) {
+      if (!isValidVideoId(track.videoId)) {
+        throw new RangeError('Invalid videoId');
+      }
+    }
+
+    const wasEmpty = this.#state.queue.length === 0;
+    const firstIndex = this.#state.queue.length;
+    this.#state.queue.push(...clean);
+    if (wasEmpty) {
+      this.#state.currentIndex = 0;
+    }
+    if (options?.playNow) {
+      this.#state.currentIndex = firstIndex;
+      this.#state.isPlaying = true;
+    }
+
+    this.#changed();
+    return this.getState();
+  }
+
   removeAt(index: number): PlayerState {
     if (!Number.isInteger(index) || index < 0 || index >= this.#state.queue.length) {
       throw new RangeError('Queue index out of range');

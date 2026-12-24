@@ -28,6 +28,8 @@ Browser / HTTP client                     audio-server (Node.js)
 ─────────────────────                     ─────────────────────
  GET / (web UI)          ───────────▶   Hono HTTP server (src/http)
  GET /api/search         ───────────▶   youtube/search.ts
+ GET /api/albums|playlists|artists/:id ▶ youtube/collections.ts
+ POST /api/queue/collection ─────────▶   youtube/collections.ts + session
  POST /api/queue         ───────────▶   player/session.ts ──▶ data/state.json
  POST /api/player/*      ───────────▶   player/session.ts
  GET /api/events (SSE)   ◀───────────   session change events
@@ -42,10 +44,13 @@ Browser / HTTP client                     audio-server (Node.js)
    generates a BotGuard Web PoToken minter. A session token is bound to
    `visitorData`; a separate playback token is minted bound to each `videoId`
    before a stream URL is deciphered and cached for 15 minutes.
-2. **Search** (`src/youtube/search.ts`) calls `yt.music.search` with type
-   `song`, falling back to `video`, and normalizes results into track metadata.
-   If a client queues only a `videoId`, `getTrackInfo` fills in metadata from
-   `yt.music.getInfo`.
+2. **Search and collections** (`src/youtube/search.ts`,
+   `src/youtube/collections.ts`, `src/youtube/mapping.ts`): search songs (with
+   a video fallback) or albums, playlists and artists through
+   `yt.music.search`. Collection detail endpoints expand albums, playlists
+   (with pagination) and artists (top songs plus album cards) into normalized
+   tracks and summaries. If a client queues only a `videoId`,
+   `getTrackInfo` fills in metadata from `yt.music.getInfo`.
 3. **Queue/session** (`src/player/session.ts`) is a single server-owned session
    with `queue`, `currentIndex`, and `isPlaying`. Mutations are persisted to
    `data/state.json` and broadcast to connected SSE clients. On restart the
@@ -78,7 +83,9 @@ src/
   youtube/
     client.ts               Innertube runtime, YouTubeService, per-video tokens
     po-token.ts             BotGuard po-token minter + youtubei.js eval shim
-    search.ts               search cache/continuations, track normalization/info
+    search.ts               typed search cache/continuations/info
+    collections.ts          album/playlist/artist detail + queue expansion
+    mapping.ts              pure Track/search-entity normalization helpers
     metadata.ts             per-runtime bounded metadata reuse cache
     formats.ts              pure audio format selection logic
     stream.ts               resolve/proxy/ffmpeg fallback, Range, timing/caches

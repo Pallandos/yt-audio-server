@@ -17,7 +17,10 @@ const $ = (id) => document.getElementById(id);
 const audio = $('audio');
 const searchForm = $('searchForm');
 const searchInput = $('searchInput');
+const searchTabs = $('searchTabs');
+const searchDetail = $('searchDetail');
 const searchResults = $('searchResults');
+const searchFooter = $('searchFooter');
 const searchStatus = $('searchStatus');
 const btnLoadMore = $('btnLoadMore');
 const queueList = $('queueList');
@@ -60,12 +63,23 @@ let loadingWatchTimer = null;
 let loadingWatchVideoId = null;
 let streamAttempt = 0;
 
+const SEARCH_TYPES = ['song', 'album', 'playlist', 'artist'];
+let searchType = 'song';
 let searchContinuation = null;
 let searchQuery = '';
 let searchLoading = false;
 let searchRequestId = 0;
 let searchAbortController = null;
 let searchResultCount = 0;
+let currentSearchResults = [];
+const searchViewCache = new Map();
+
+let detailStack = [];
+let activeDetail = null;
+let detailLoading = false;
+let detailBusy = false;
+let detailRequestId = 0;
+let detailAbortController = null;
 
 let eventSource = null;
 let sseConnected = false;
@@ -838,24 +852,27 @@ async function addTrack(track, playNow) {
   }
 }
 
-function buildResultItem(track) {
-  const item = el('div', 'result');
-  if (track.thumbnail) {
+function buildArtNode(url, size = 44) {
+  if (url) {
     const img = el('img');
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = '';
-    img.width = 44;
-    img.height = 44;
-    img.src = sizedThumbnail(track.thumbnail, 44);
-    item.appendChild(img);
-  } else {
-    const placeholder = el('div', 'art-placeholder', '♪');
-    placeholder.style.width = '44px';
-    placeholder.style.height = '44px';
-    placeholder.style.fontSize = '1.2rem';
-    item.appendChild(placeholder);
+    img.width = size;
+    img.height = size;
+    img.src = sizedThumbnail(url, size);
+    return img;
   }
+  const placeholder = el('div', 'art-placeholder', '♪');
+  placeholder.style.width = `${size}px`;
+  placeholder.style.height = `${size}px`;
+  placeholder.style.fontSize = '1.2rem';
+  return placeholder;
+}
+
+function buildResultItem(track) {
+  const item = el('div', 'result');
+  item.appendChild(buildArtNode(track.thumbnail, 44));
 
   const info = el('div', 'result-info');
   info.appendChild(el('div', 'result-title', track.title));
@@ -888,25 +905,108 @@ function buildResultItem(track) {
   return item;
 }
 
-function renderSearchResults(results, append = false) {
-  if (!append) searchResults.replaceChildren();
+const SEARCH_TYPE_LABELS = {
+  song: 'Songs',
+  album: 'Albums',
+  playlist: 'Playlists',
+  artist: 'Artists',
+};
 
+const ENTITY_TYPE_LABELS = {
+  album: 'Album',
+  playlist: 'Playlist',
+  artist: 'Artist',
+};
+
+function formatTrackCount(count) {
+  if (!Number.isFinite(count) || count <= 0) return '';
+  return `${Math.round(count)} track${count === 1 ? '' : 's'}`;
+}
+
+function entitySubtitle(entity) {
+  if (!entity) return '';
+  if (entity.type === 'album') {
+    return [
+      'Album',
+      (entity.artists || []).join(', '),
+      entity.year || '',
+      formatTrackCount(entity.trackCount),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
+  if (entity.type === 'playlist') {
+    return [
+      'Playlist',
+      entity.author || '',
+      formatTrackCount(entity.trackCount),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
+  return ['Artist', entity.subtitle || ''].filter(Boolean).join(' · ');
+}
+
+function searchEmptyMessage(type) {
+  return `No ${(SEARCH_TYPE_LABELS[type] || 'results').toLowerCase()} found.`;
+}
+
+function buildEntityResultItem(entity) {
+  const item = el('div', 'result entity-result');
+  item.appendChild(buildArtNode(entity.thumbnail, 44));
+
+  const info = el('div', 'result-info');
+  info.appendChild(el('div', 'result-title', entity.title));
+  info.appendChild(el('div', 'result-sub', entitySubtitle(entity)));
+  item.appendChild(info);
+
+  const actions = el('div', 'result-actions');
+  const openBtn = el('button', 'btn small secondary', 'Open');
+  openBtn.type = 'button';
+  openBtn.setAttribute('aria-label', `Open ${entity.title}`);
+  openBtn.addEventListener('click', () => {
+    void openEntityDetail(entity);
+  });
+  actions.appendChild(openBtn);
+  item.appendChild(actions);
+  return item;
+}
+
+function renderSearchResults(type, results, append = false, emptyMessage = 'No results found.') {
   if (!results || results.length === 0) {
     if (!append) {
-      searchResults.appendChild(el('p', 'empty', 'No results found.'));
+      searchResults.replaceChildren(el('p', 'empty', emptyMessage));
+      searchStatus.textContent = '';
+    } else {
+      searchStatus.textContent = emptyMessage;
     }
     return;
   }
 
+  if (!append) {
+    searchResults.replaceChildren();
+    searchResultCount = 0;
+  }
   searchResultCount += results.length;
   const fragment = document.createDocumentFragment();
-  for (const track of results) {
-    fragment.appendChild(buildResultItem(track));
+  for (const item of results) {
+    fragment.appendChild(
+      type === 'song' ? buildResultItem(item) : buildEntityResultItem(item),
+    );
   }
   searchResults.appendChild(fragment);
   searchStatus.textContent = `${searchResultCount} result${
     searchResultCount === 1 ? '' : 's'
   }`;
+}
+
+function updateSearchTabs() {
+  for (const btn of searchTabs.querySelectorAll('[data-search-type]')) {
+    btn.setAttribute(
+      'aria-selected',
+      btn.dataset.searchType === searchType ? 'true' : 'false',
+    );
+  }
 }
 
 function setSearchBusy(busy) {
@@ -916,7 +1016,429 @@ function setSearchBusy(busy) {
   btnLoadMore.disabled = busy;
 }
 
-async function runSearch({ query, continuation = null, append = false, emptyMessage }) {
+function closeDetail() {
+  if (detailAbortController) {
+    try {
+      detailAbortController.abort();
+    } catch {
+      // ignore already aborted requests
+    }
+    detailAbortController = null;
+  }
+  detailRequestId += 1;
+  detailStack = [];
+  activeDetail = null;
+  detailBusy = false;
+  searchDetail.replaceChildren();
+  searchDetail.hidden = true;
+  searchResults.hidden = false;
+  searchFooter.hidden = false;
+}
+
+function detailBack() {
+  if (detailAbortController) {
+    try {
+      detailAbortController.abort();
+    } catch {
+      // ignore already aborted requests
+    }
+    detailAbortController = null;
+  }
+  detailRequestId += 1;
+  detailBusy = false;
+  if (detailStack.length > 0) {
+    activeDetail = detailStack.pop();
+    renderDetail();
+    return;
+  }
+  closeDetail();
+}
+
+function detailDisplayInfo() {
+  const detail = activeDetail;
+  if (!detail) return null;
+  const key = detail.item.type;
+  const fetched = detail.data && detail.data[key] ? detail.data[key] : null;
+  let entity = { ...(fetched || detail.item) };
+  if (detail.item.type === 'playlist') {
+    entity = {
+      ...entity,
+      author: entity.author || detail.item.author || null,
+      thumbnail: entity.thumbnail || detail.item.thumbnail || null,
+      trackCount:
+        entity.trackCount ?? detail.item.trackCount ?? null,
+    };
+  } else if (detail.item.type === 'album') {
+    entity = {
+      ...entity,
+      artists:
+        entity.artists && entity.artists.length
+          ? entity.artists
+          : detail.item.artists || [],
+      year: entity.year || detail.item.year || null,
+      thumbnail: entity.thumbnail || detail.item.thumbnail || null,
+      trackCount:
+        entity.trackCount ?? detail.item.trackCount ?? null,
+    };
+  } else {
+    entity = {
+      ...entity,
+      subtitle: entity.subtitle || detail.item.subtitle || null,
+      thumbnail: entity.thumbnail || detail.item.thumbnail || null,
+    };
+  }
+  return {
+    entity,
+    description:
+      detail.item.type === 'artist' ? detail.data?.description || null : null,
+  };
+}
+
+function buildAlbumCard(album) {
+  const card = el('button', 'album-card');
+  card.type = 'button';
+  card.setAttribute('aria-label', `Open album ${album.title}`);
+  if (album.thumbnail) {
+    const img = el('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    img.src = sizedThumbnail(album.thumbnail, 160);
+    card.appendChild(img);
+  } else {
+    const placeholder = el('div', 'art-placeholder', '♪');
+    placeholder.style.aspectRatio = '1';
+    placeholder.style.height = 'auto';
+    placeholder.style.fontSize = '1.5rem';
+    card.appendChild(placeholder);
+  }
+  card.appendChild(el('div', 'album-card-title', album.title));
+  const sub = [(album.artists || []).join(', '), album.year || '']
+    .filter(Boolean)
+    .join(' · ');
+  card.appendChild(el('div', 'album-card-sub', sub));
+  card.addEventListener('click', () => {
+    void openEntityDetail(album, { pushCurrent: true });
+  });
+  return card;
+}
+
+function renderDetail() {
+  searchDetail.replaceChildren();
+  const detail = activeDetail;
+  if (!detail) return;
+
+  const head = el('div', 'detail-head');
+  const backBtn = el('button', 'btn small ghost', '← Back');
+  backBtn.type = 'button';
+  backBtn.addEventListener('click', detailBack);
+  head.appendChild(backBtn);
+  head.appendChild(
+    el('span', 'eyebrow', ENTITY_TYPE_LABELS[detail.item.type] || 'Collection'),
+  );
+  const status = el('span', 'muted small detail-status');
+  status.setAttribute('aria-live', 'polite');
+  head.appendChild(status);
+  detail.statusEl = status;
+  searchDetail.appendChild(head);
+
+  if (detail.error) {
+    searchDetail.appendChild(el('p', 'empty', detail.error));
+    return;
+  }
+  if (detail.loading || !detail.data) {
+    searchDetail.appendChild(
+      el(
+        'p',
+        'empty',
+        `Loading ${(ENTITY_TYPE_LABELS[detail.item.type] || 'collection').toLowerCase()}…`,
+      ),
+    );
+    return;
+  }
+
+  const { entity, description } = detailDisplayInfo();
+  const hero = el('div', 'detail-hero');
+  if (entity.thumbnail) {
+    const img = el('img', 'detail-art');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    img.width = 72;
+    img.height = 72;
+    img.src = sizedThumbnail(entity.thumbnail, 72);
+    hero.appendChild(img);
+  } else {
+    const placeholder = el('div', 'art-placeholder detail-placeholder', '♪');
+    hero.appendChild(placeholder);
+  }
+  const info = el('div', 'detail-info');
+  info.appendChild(el('h4', '', entity.title));
+  info.appendChild(el('p', 'muted small', entitySubtitle(entity)));
+  if (description) info.appendChild(el('p', 'detail-desc', description));
+
+  const actions = el('div', 'detail-actions');
+  const addAllBtn = el(
+    'button',
+    'btn small secondary',
+    detail.item.type === 'artist' ? 'Add top songs' : 'Add all',
+  );
+  addAllBtn.type = 'button';
+  addAllBtn.dataset.collectionAction = 'add';
+  addAllBtn.disabled = detailBusy || detail.tracks.length === 0;
+  addAllBtn.addEventListener('click', () => {
+    void addCollection(detail.item, false);
+  });
+  actions.appendChild(addAllBtn);
+
+  const playAllBtn = el(
+    'button',
+    'btn small primary',
+    detail.item.type === 'artist' ? 'Play top songs' : 'Play all',
+  );
+  playAllBtn.type = 'button';
+  playAllBtn.dataset.collectionAction = 'play';
+  playAllBtn.disabled = detailBusy || detail.tracks.length === 0;
+  playAllBtn.addEventListener('click', () => {
+    void addCollection(detail.item, true);
+  });
+  actions.appendChild(playAllBtn);
+  info.appendChild(actions);
+  hero.appendChild(info);
+  searchDetail.appendChild(hero);
+
+  if (detail.item.type === 'artist') {
+    searchDetail.appendChild(
+      el('div', 'detail-section-title', `Top songs (${detail.tracks.length})`),
+    );
+    if (detail.tracks.length === 0) {
+      searchDetail.appendChild(el('p', 'empty', 'No top songs found.'));
+    } else {
+      const list = el('div', 'detail-list');
+      for (const track of detail.tracks) {
+        list.appendChild(buildResultItem(track));
+      }
+      searchDetail.appendChild(list);
+    }
+
+    if (detail.albums.length > 0) {
+      searchDetail.appendChild(
+        el('div', 'detail-section-title', `Albums & singles (${detail.albums.length})`),
+      );
+      const albums = el('div', 'detail-albums');
+      for (const album of detail.albums) {
+        albums.appendChild(buildAlbumCard(album));
+      }
+      searchDetail.appendChild(albums);
+    }
+    return;
+  }
+
+  if (detail.tracks.length === 0) {
+    searchDetail.appendChild(el('p', 'empty', 'No tracks found.'));
+  } else {
+    const list = el('div', 'detail-list');
+    for (const track of detail.tracks) {
+      list.appendChild(buildResultItem(track));
+    }
+    searchDetail.appendChild(list);
+  }
+
+  if (detail.item.type === 'playlist' && detail.playlistContinuation) {
+    const more = el('button', 'btn small secondary', 'Load more tracks');
+    more.type = 'button';
+    more.dataset.loadMoreTracks = 'true';
+    more.disabled = detailBusy;
+    more.addEventListener('click', () => {
+      void loadMoreDetailTracks();
+    });
+    searchDetail.appendChild(more);
+  }
+}
+
+async function openEntityDetail(entity, options = {}) {
+  if (options.pushCurrent && activeDetail && !activeDetail.loading) {
+    detailStack.push(activeDetail);
+  } else if (!options.pushCurrent) {
+    detailStack = [];
+  }
+  if (detailAbortController) {
+    try {
+      detailAbortController.abort();
+    } catch {
+      // ignore already aborted requests
+    }
+  }
+  detailAbortController = new AbortController();
+  const controller = detailAbortController;
+  const requestId = ++detailRequestId;
+  detailBusy = false;
+  activeDetail = {
+    item: entity,
+    loading: true,
+    data: null,
+    tracks: [],
+    albums: [],
+    playlistContinuation: null,
+    error: null,
+    statusEl: null,
+  };
+  searchDetail.hidden = false;
+  searchResults.hidden = true;
+  searchFooter.hidden = true;
+  renderDetail();
+  try {
+    const path =
+      entity.type === 'album'
+        ? `/api/albums/${encodeURIComponent(entity.id)}`
+        : entity.type === 'playlist'
+          ? `/api/playlists/${encodeURIComponent(entity.id)}`
+          : `/api/artists/${encodeURIComponent(entity.id)}`;
+    const data = await api(path, { signal: controller.signal });
+    if (requestId !== detailRequestId || !activeDetail) return;
+    activeDetail = {
+      item: entity,
+      loading: false,
+      data,
+      tracks: data.tracks || [],
+      albums: data.albums || [],
+      playlistContinuation:
+        entity.type === 'playlist' ? data.continuation || null : null,
+      error: null,
+      statusEl: activeDetail.statusEl,
+    };
+    renderDetail();
+  } catch (error) {
+    if (
+      requestId !== detailRequestId ||
+      !activeDetail ||
+      error.code === 'ABORTED'
+    ) {
+      return;
+    }
+    activeDetail = {
+      ...activeDetail,
+      loading: false,
+      error: error.message,
+    };
+    renderDetail();
+  }
+}
+
+async function loadMoreDetailTracks() {
+  const detail = activeDetail;
+  if (
+    !detail ||
+    detail.item.type !== 'playlist' ||
+    !detail.playlistContinuation ||
+    detailBusy
+  ) {
+    return;
+  }
+  const continuation = detail.playlistContinuation;
+  detailBusy = true;
+  if (detail.statusEl) detail.statusEl.textContent = 'Loading more tracks…';
+  for (const btn of searchDetail.querySelectorAll(
+    '[data-collection-action], [data-load-more-tracks]',
+  )) {
+    btn.disabled = true;
+  }
+  try {
+    const data = await api(
+      `/api/playlists/${encodeURIComponent(detail.item.id)}?continuation=${encodeURIComponent(continuation)}`,
+      { signal: detailAbortController?.signal },
+    );
+    if (activeDetail !== detail) return;
+    detail.tracks = detail.tracks.concat(data.tracks || []);
+    detail.playlistContinuation = data.continuation || null;
+    if (data.playlist) {
+      detail.data.playlist = { ...detail.data.playlist, ...data.playlist };
+    }
+    detailBusy = false;
+    renderDetail();
+  } catch (error) {
+    if (activeDetail !== detail || error.code === 'ABORTED') return;
+    detailBusy = false;
+    renderDetail();
+    if (activeDetail?.statusEl) activeDetail.statusEl.textContent = error.message;
+  }
+}
+
+async function addCollection(entity, playNow) {
+  if (detailBusy) return;
+  const detail = activeDetail;
+  detailBusy = true;
+  if (detail?.statusEl) {
+    detail.statusEl.textContent = playNow ? 'Adding and starting…' : 'Adding…';
+  }
+  for (const btn of searchDetail.querySelectorAll(
+    '[data-collection-action], [data-load-more-tracks]',
+  )) {
+    btn.disabled = true;
+  }
+  try {
+    const data = await api('/api/queue/collection', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: entity.type,
+        id: entity.id,
+        playNow: Boolean(playNow),
+      }),
+    });
+    handleState(data);
+    if (data.truncated) {
+      showHint(
+        `Collection was larger than ${data.addedCount} tracks; added the first ${data.addedCount}.`,
+      );
+    } else {
+      showHint('');
+    }
+    if (detail?.statusEl) {
+      detail.statusEl.textContent = `Added ${data.addedCount} track${
+        data.addedCount === 1 ? '' : 's'
+      }`;
+    }
+  } catch (error) {
+    if (error.code === 'ABORTED') return;
+    if (detail?.statusEl) {
+      detail.statusEl.textContent = error.message;
+    } else {
+      showHint(error.message);
+    }
+  } finally {
+    detailBusy = false;
+    for (const btn of searchDetail.querySelectorAll('[data-collection-action]')) {
+      btn.disabled = false;
+    }
+    for (const btn of searchDetail.querySelectorAll('[data-load-more-tracks]')) {
+      btn.disabled = false;
+    }
+  }
+}
+
+function renderCachedSearchView(type, query) {
+  const view = searchViewCache.get(type);
+  if (!view || view.query !== query) return false;
+  searchType = type;
+  updateSearchTabs();
+  searchQuery = query;
+  searchContinuation = view.continuation;
+  currentSearchResults = view.items.slice();
+  searchResultCount = 0;
+  renderSearchResults(
+    type,
+    currentSearchResults,
+    false,
+    searchEmptyMessage(type),
+  );
+  btnLoadMore.textContent = 'Load more';
+  btnLoadMore.hidden = !searchContinuation;
+  searchResults.hidden = false;
+  searchFooter.hidden = false;
+  return true;
+}
+
+async function runSearch({ query, type = searchType, continuation = null, append = false, emptyMessage }) {
   const isNewSearch = !append;
   if (isNewSearch) {
     if (searchAbortController) {
@@ -926,6 +1448,9 @@ async function runSearch({ query, continuation = null, append = false, emptyMess
         // ignore already aborted requests
       }
     }
+    closeDetail();
+    searchType = type;
+    updateSearchTabs();
     searchAbortController = new AbortController();
   }
   const controller = searchAbortController;
@@ -934,6 +1459,7 @@ async function runSearch({ query, continuation = null, append = false, emptyMess
     searchQuery = query;
     searchContinuation = null;
     searchResultCount = 0;
+    currentSearchResults = [];
     searchResults.replaceChildren(el('p', 'empty', 'Searching…'));
     searchStatus.textContent = 'Searching…';
     btnLoadMore.hidden = true;
@@ -944,23 +1470,33 @@ async function runSearch({ query, continuation = null, append = false, emptyMess
   setSearchBusy(true);
   try {
     showHint('');
-    const params = new URLSearchParams({ q: query });
+    const params = new URLSearchParams({ q: query, type });
     if (continuation) params.set('continuation', continuation);
     const data = await api(`/api/search?${params.toString()}`, {
       signal: controller?.signal,
     });
     if (requestId !== searchRequestId) return;
+    const pageResults = Array.isArray(data.results) ? data.results : [];
     searchContinuation = data.continuation || null;
-    renderSearchResults(data.results || [], append);
-    if (!data.results || data.results.length === 0) {
-      searchStatus.textContent = emptyMessage;
+    if (append) {
+      currentSearchResults = currentSearchResults.concat(pageResults);
+      renderSearchResults(type, pageResults, true, emptyMessage);
+    } else {
+      currentSearchResults = pageResults.slice();
+      renderSearchResults(type, currentSearchResults, false, emptyMessage);
     }
+    searchViewCache.set(type, {
+      query,
+      items: currentSearchResults.slice(),
+      continuation: searchContinuation,
+    });
     btnLoadMore.hidden = !searchContinuation;
   } catch (error) {
     if (requestId !== searchRequestId || error.code === 'ABORTED') return;
     if (append) {
       showHint(error.message);
     } else {
+      searchViewCache.delete(type);
       searchResults.replaceChildren(el('p', 'empty', error.message));
       searchStatus.textContent = '';
     }
@@ -978,15 +1514,48 @@ async function doSearch(event) {
   if (!query) return;
   await runSearch({
     query,
+    type: searchType,
     append: false,
-    emptyMessage: 'No results found.',
+    emptyMessage: searchEmptyMessage(searchType),
+  });
+}
+
+async function switchSearchType(type) {
+  if (!SEARCH_TYPES.includes(type)) return;
+  if (searchAbortController) {
+    try {
+      searchAbortController.abort();
+    } catch {
+      // ignore already aborted requests
+    }
+  }
+  searchRequestId += 1;
+  searchLoading = false;
+  setSearchBusy(false);
+  closeDetail();
+  searchType = type;
+  updateSearchTabs();
+  const query = searchInput.value.trim() || searchQuery;
+  if (!query) {
+    searchResults.replaceChildren();
+    searchStatus.textContent = '';
+    btnLoadMore.hidden = true;
+    return;
+  }
+  if (renderCachedSearchView(type, query)) return;
+  await runSearch({
+    query,
+    type,
+    append: false,
+    emptyMessage: searchEmptyMessage(type),
   });
 }
 
 async function loadMoreSearch() {
-  if (!searchContinuation || searchLoading) return;
+  if (!searchContinuation || searchLoading || activeDetail) return;
   await runSearch({
     query: searchQuery,
+    type: searchType,
     continuation: searchContinuation,
     append: true,
     emptyMessage: 'No more results.',
@@ -1169,6 +1738,13 @@ btnRetry.addEventListener('click', () => {
 });
 
 searchForm.addEventListener('submit', doSearch);
+searchTabs.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!target || typeof target.closest !== 'function') return;
+  const tab = target.closest('[data-search-type]');
+  if (!tab) return;
+  void switchSearchType(tab.dataset.searchType);
+});
 btnLoadMore.addEventListener('click', () => {
   void loadMoreSearch();
 });
