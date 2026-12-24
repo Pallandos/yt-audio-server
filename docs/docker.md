@@ -48,7 +48,7 @@ YouTube is still initializing (`readiness.ready` is `false` in that phase).
    ```
 
    `YT_AUDIO_VERSION` is required by `compose.yaml` (use a release version such
-   as `0.1.0` or `edge`). `AUTH_TOKEN` is recommended; leave it empty only on a
+   as `0.1.0`). `AUTH_TOKEN` is recommended; leave it empty only on a
    fully trusted network. Add YouTube cookies if you need reliable streaming
    (see [YouTube cookies](#youtube-cookies)).
 
@@ -249,15 +249,15 @@ docker exec <container> node scripts/healthcheck.mjs
    checks unauthenticated requests return `401`, verifies the process is not
    root, writes a marker to `/data`, confirms a clean exit on `docker stop`,
    and checks the marker survives replacing the container.
-3. **publish** — on non-PR runs, builds for `linux/amd64` and `linux/arm64`
-   and pushes to `ghcr.io/<owner>/<repo>` (lowercased), using
-   `docker/metadata-action` for tags.
+3. **publish** — only on version tag pushes (`v*.*.*`), builds for
+   `linux/amd64` and `linux/arm64` and pushes to `ghcr.io/<owner>/<repo>`
+   (lowercased), using `docker/metadata-action` for tags. Branch pushes,
+   pull requests and manual dispatches do not publish.
 
 Published tags:
 
 | Tag | When |
 | --- | --- |
-| `edge` | Pushes to the default branch (`master`). |
 | `X.Y.Z` | Git tag `vX.Y.Z`, matching `package.json`. |
 | `X.Y` | Same release tags; tracks the latest patch of that minor. |
 | `latest` | Same release tags. |
