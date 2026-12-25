@@ -4,6 +4,8 @@ import test from 'node:test';
 
 import { Window } from 'happy-dom';
 
+import { loadWebApp } from './web-dom-helpers.js';
+
 function wait(ms = 10) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -139,22 +141,13 @@ test('web search tabs, collection detail, add-all and playlist pagination work',
         tracks: [track('aaaaaaaaaaa', 'Instant Crush')],
         albums: [album],
       };
-    } else if (path === '/api/queue/collection') {
+    } else if (path === '/api/collections/tracks') {
       const parsed = JSON.parse(init?.body || '{}') as Record<string, unknown>;
       collectionCalls.push(parsed);
       const added = parsed.type === 'album' ? albumTracks : playlistTracks;
-      currentState = {
-        queue: added,
-        currentIndex: parsed.playNow ? 0 : -1,
-        isPlaying: Boolean(parsed.playNow),
-        updatedAt: new Date().toISOString(),
-        currentTrack: added[0] ?? null,
-      };
-      body = {
-        ...currentState,
-        addedCount: added.length,
-        truncated: false,
-      };
+      body = { tracks: added, truncated: false };
+    } else if (path === '/api/state/sync') {
+      body = { ...currentState, updatedAt: new Date().toISOString() };
     } else {
       body = { error: { code: 'NOT_FOUND', message: 'not found' } };
       return {
@@ -181,7 +174,7 @@ test('web search tabs, collection detail, add-all and playlist pagination work',
   (window as unknown as { setInterval: unknown }).setInterval = () => 0;
   (window as unknown as { clearInterval: unknown }).clearInterval = () => undefined;
 
-  window.eval(readFileSync(new URL('../src/web/app.js', import.meta.url), 'utf8'));
+  await loadWebApp(window);
   try {
     await wait(20);
     const document = window.document;
@@ -242,7 +235,6 @@ test('web search tabs, collection detail, add-all and playlist pagination work',
       {
         type: 'album',
         id: album.id,
-        playNow: true,
       },
     ]);
 

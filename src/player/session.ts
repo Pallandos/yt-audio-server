@@ -16,9 +16,9 @@ import {
   trackSchema,
 } from '../validation.js';
 
-import type { PlayerState, Track } from './types.js';
+import type { PlayerSnapshot, PlayerState, Track } from './types.js';
 
-const STATE_SCHEMA_VERSION = 1;
+const STATE_SCHEMA_VERSION = 2;
 
 const SCHEMA_SQL = `
   PRAGMA journal_mode = WAL;
@@ -32,6 +32,7 @@ const SCHEMA_SQL = `
     schema_version INTEGER NOT NULL,
     current_index INTEGER NOT NULL,
     is_playing INTEGER NOT NULL DEFAULT 0,
+    playback_time REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS queue_items (
@@ -75,7 +76,18 @@ function decodeQueueRows(rows: { track_json?: string }[]): Track[] {
   );
 }
 
-function snapshotFrom(queue: Track[], rawIndex: number): PlayerState {
+function clampCurrentTime(currentTime: unknown, track?: Track): number {
+  if (typeof currentTime !== 'number' || !Number.isFinite(currentTime)) return 0;
+  const nonNegative = Math.max(0, currentTime);
+  if (track && track.duration > 0) return Math.min(nonNegative, track.duration);
+  return nonNegative;
+}
+
+function snapshotFrom(
+  queue: Track[],
+  rawIndex: number,
+  rawCurrentTime = 0,
+): PlayerState {
   const currentIndex =
     queue.length === 0
       ? -1
@@ -84,6 +96,10 @@ function snapshotFrom(queue: Track[], rawIndex: number): PlayerState {
     queue,
     currentIndex,
     isPlaying: false,
+    currentTime:
+      currentIndex >= 0
+        ? clampCurrentTime(rawCurrentTime, queue[currentIndex])
+        : 0,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -153,6 +169,7 @@ export class SessionStore extends EventEmitter {
       queue: [],
       currentIndex: -1,
       isPlaying: false,
+      currentTime: 0,
       updatedAt: new Date().toISOString(),
     };
   }
@@ -186,8 +203,21 @@ export class SessionStore extends EventEmitter {
   #connectAndInitSchema(): void {
     this.#db = new DatabaseSync(this.#dbPath);
     this.#db.exec(SCHEMA_SQL);
-    this.#prepareStatements();
+    this.#migrateStateTable();
     this.#checkSchemaVersion();
+    this.#prepareStatements();
+  }
+
+  #migrateStateTable(): void {
+    const db = this.#db!;
+    const columns = db.prepare('PRAGMA table_info(state)').all() as {
+      name?: string;
+    }[];
+    if (!columns.some((column) => column.name === 'playback_time')) {
+      db.exec(
+        'ALTER TABLE state ADD COLUMN playback_time REAL NOT NULL DEFAULT 0',
+      );
+    }
   }
 
   #closeDatabaseHandle(): void {
@@ -224,7 +254,7 @@ export class SessionStore extends EventEmitter {
   #prepareStatements(): void {
     const db = this.#db!;
     this.#stmtSelectState = db.prepare(
-      'SELECT current_index, updated_at FROM state WHERE id = 1',
+      'SELECT current_index, playback_time, updated_at FROM state WHERE id = 1',
     );
     this.#stmtSelectQueue = db.prepare(
       'SELECT track_json FROM queue_items ORDER BY position ASC',
@@ -234,12 +264,13 @@ export class SessionStore extends EventEmitter {
       'INSERT INTO queue_items (position, track_json) VALUES (?, ?)',
     );
     this.#stmtUpsertState = db.prepare(`
-      INSERT INTO state (id, schema_version, current_index, is_playing, updated_at)
-      VALUES (1, ?, ?, ?, ?)
+      INSERT INTO state (id, schema_version, current_index, is_playing, playback_time, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         schema_version = excluded.schema_version,
         current_index = excluded.current_index,
         is_playing = excluded.is_playing,
+        playback_time = excluded.playback_time,
         updated_at = excluded.updated_at
     `);
   }
@@ -285,7 +316,7 @@ export class SessionStore extends EventEmitter {
     if (!this.#db || !this.#stmtSelectState || !this.#stmtSelectQueue) return;
     try {
       const row = this.#stmtSelectState.get() as
-        | { current_index?: number; updated_at?: string }
+        | { current_index?: number; playback_time?: number; updated_at?: string }
         | undefined;
       if (!row) return;
 
@@ -294,7 +325,11 @@ export class SessionStore extends EventEmitter {
       }[];
       const rawIndex =
         typeof row.current_index === 'number' ? row.current_index : -1;
-      this.#state = snapshotFrom(decodeQueueRows(queueRows), rawIndex);
+      this.#state = snapshotFrom(
+        decodeQueueRows(queueRows),
+        rawIndex,
+        typeof row.playback_time === 'number' ? row.playback_time : 0,
+      );
     } catch (error) {
       logger.warn('Could not load state from database, starting empty', {
         path: this.#dbPath,
@@ -316,7 +351,7 @@ export class SessionStore extends EventEmitter {
       const queue = parseStoredTracks(parsed.queue);
       const rawIndex =
         typeof parsed.currentIndex === 'number' ? parsed.currentIndex : -1;
-      this.#state = snapshotFrom(queue, rawIndex);
+      this.#state = snapshotFrom(queue, rawIndex, parsed.currentTime ?? 0);
       this.#persist();
       try {
         renameSync(legacyPath, `${legacyPath}.migrated`);
@@ -362,6 +397,7 @@ export class SessionStore extends EventEmitter {
           STATE_SCHEMA_VERSION,
           this.#state.currentIndex,
           this.#state.isPlaying ? 1 : 0,
+          this.#state.currentTime,
           this.#state.updatedAt,
         );
         db.exec('COMMIT');
@@ -400,6 +436,7 @@ export class SessionStore extends EventEmitter {
       })),
       currentIndex: this.#state.currentIndex,
       isPlaying: this.#state.isPlaying,
+      currentTime: this.#state.currentTime,
       updatedAt: this.#state.updatedAt,
     };
   }
@@ -429,6 +466,7 @@ export class SessionStore extends EventEmitter {
 
     if (wasEmpty) {
       this.#state.currentIndex = 0;
+      this.#state.currentTime = 0;
     }
 
     this.#changed();
@@ -451,10 +489,12 @@ export class SessionStore extends EventEmitter {
     this.#state.queue.push(...clean);
     if (wasEmpty) {
       this.#state.currentIndex = 0;
+      this.#state.currentTime = 0;
     }
     if (options?.playNow) {
       this.#state.currentIndex = firstIndex;
       this.#state.isPlaying = true;
+      this.#state.currentTime = 0;
     }
 
     this.#changed();
@@ -471,6 +511,7 @@ export class SessionStore extends EventEmitter {
     if (this.#state.queue.length === 0) {
       this.#state.currentIndex = -1;
       this.#state.isPlaying = false;
+      this.#state.currentTime = 0;
     } else if (index < this.#state.currentIndex) {
       this.#state.currentIndex -= 1;
     } else if (index === this.#state.currentIndex) {
@@ -479,6 +520,7 @@ export class SessionStore extends EventEmitter {
         this.#state.queue.length - 1,
       );
       this.#state.isPlaying = false;
+      this.#state.currentTime = 0;
     }
 
     this.#changed();
@@ -518,6 +560,7 @@ export class SessionStore extends EventEmitter {
     }
     this.#state.currentIndex = index;
     this.#state.isPlaying = playing;
+    this.#state.currentTime = 0;
     this.#changed();
     return this.getState();
   }
@@ -538,8 +581,10 @@ export class SessionStore extends EventEmitter {
     if (this.#state.currentIndex < this.#state.queue.length - 1) {
       this.#state.currentIndex += 1;
       this.#state.isPlaying = playing;
+      this.#state.currentTime = 0;
     } else {
       this.#state.isPlaying = false;
+      this.#state.currentTime = 0;
     }
     this.#changed();
     return this.getState();
@@ -551,6 +596,9 @@ export class SessionStore extends EventEmitter {
     if (this.#state.currentIndex > 0) {
       this.#state.currentIndex -= 1;
       this.#state.isPlaying = playing;
+      this.#state.currentTime = 0;
+    } else if (this.#state.currentIndex === 0) {
+      this.#state.currentTime = 0;
     }
     this.#changed();
     return this.getState();
@@ -560,7 +608,70 @@ export class SessionStore extends EventEmitter {
     this.#state.queue = [];
     this.#state.currentIndex = -1;
     this.#state.isPlaying = false;
+    this.#state.currentTime = 0;
     this.#changed();
     return this.getState();
   }
+
+  /**
+   * Idempotently replace the persisted snapshot with a complete client-owned
+   * player snapshot. Repeating the same snapshot returns the current state
+   * without emitting another change event.
+   */
+  syncSnapshot(snapshot: PlayerSnapshot): PlayerState {
+    const queue = snapshot.queue.map((track) => normalizeTrack(track));
+    for (const track of queue) {
+      if (!isValidVideoId(track.videoId)) {
+        throw new RangeError('Invalid videoId');
+      }
+    }
+    const currentIndex =
+      queue.length === 0
+        ? -1
+        : Math.min(
+            Math.max(
+              Number.isInteger(snapshot.currentIndex)
+                ? snapshot.currentIndex
+                : 0,
+              0,
+            ),
+            queue.length - 1,
+          );
+    const isPlaying = queue.length === 0 ? false : snapshot.isPlaying === true;
+    const currentTime =
+      currentIndex >= 0
+        ? clampCurrentTime(snapshot.currentTime, queue[currentIndex])
+        : 0;
+    const sameQueue =
+      queue.length === this.#state.queue.length &&
+      queue.every((track, index) =>
+        statesTrackEqual(track, this.#state.queue[index]!),
+      );
+    if (
+      sameQueue &&
+      currentIndex === this.#state.currentIndex &&
+      isPlaying === this.#state.isPlaying &&
+      Math.abs(currentTime - this.#state.currentTime) < 0.001
+    ) {
+      return this.getState();
+    }
+    this.#state.queue = queue;
+    this.#state.currentIndex = currentIndex;
+    this.#state.isPlaying = isPlaying;
+    this.#state.currentTime = currentTime;
+    this.#changed();
+    return this.getState();
+  }
+}
+
+function statesTrackEqual(left: Track, right: Track): boolean {
+  return (
+    left.videoId === right.videoId &&
+    left.title === right.title &&
+    left.album === right.album &&
+    left.duration === right.duration &&
+    left.thumbnail === right.thumbnail &&
+    left.artists.length === right.artists.length &&
+    left.artists.every((artist, index) => artist === right.artists[index])
+  );
 }

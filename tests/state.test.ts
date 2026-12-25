@@ -127,7 +127,7 @@ test('legacy JSON snapshots migrate into SQLite once', () => {
     const row = db
       .prepare('SELECT value FROM meta WHERE key = ?')
       .get('schema_version') as { value?: string } | undefined;
-    assert.equal(row?.value, '1');
+    assert.equal(row?.value, '2');
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

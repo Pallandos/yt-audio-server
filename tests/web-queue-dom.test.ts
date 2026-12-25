@@ -4,6 +4,8 @@ import test from 'node:test';
 
 import { Window } from 'happy-dom';
 
+import { loadWebApp } from './web-dom-helpers.js';
+
 const QUEUE_SIZE = 300;
 
 function makeState(count = QUEUE_SIZE) {
@@ -81,7 +83,9 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
           ffmpeg: true,
           authEnabled: false,
         }
-      : currentState;
+      : url.startsWith('/api/state/sync')
+        ? { ...currentState, updatedAt: new Date().toISOString() }
+        : currentState;
     return {
       ok: true,
       status: 200,
@@ -102,9 +106,7 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
   (window as unknown as { setInterval: unknown }).setInterval = () => 0;
   (window as unknown as { clearInterval: unknown }).clearInterval = () => undefined;
 
-  window.eval(
-    readFileSync(new URL('../src/web/app.js', import.meta.url), 'utf8'),
-  );
+  await loadWebApp(window);
   try {
     await new Promise((resolve) => setTimeout(resolve, 20));
     const queueList = window.document.getElementById('queueList')!;

@@ -1,3 +1,7 @@
+import { createMediaSessionController } from './media-session.js';
+import { normalizeTrack } from './player-core.js';
+import { createPlayer } from './player.js';
+
 const params = new URLSearchParams(window.location.search);
 let token = params.get('token') || localStorage.getItem('yt-audio-token') || '';
 if (params.get('token')) {
@@ -15,6 +19,7 @@ if (params.get('token')) {
 const $ = (id) => document.getElementById(id);
 
 const audio = $('audio');
+const nextAudio = $('nextAudio');
 const searchForm = $('searchForm');
 const searchInput = $('searchInput');
 const searchTabs = $('searchTabs');
@@ -51,17 +56,20 @@ let appState = {
   queue: [],
   currentIndex: -1,
   isPlaying: false,
-  currentTrack: null,
+  currentTime: 0,
+  updatedAt: null,
 };
-let loadedVideoId = null;
-let suppressAudioEvents = false;
-let suppressTimer = null;
+let player = null;
+let mediaSessionController = null;
 let authRequired = false;
 let offline = false;
 let isSeeking = false;
-let loadingWatchTimer = null;
-let loadingWatchVideoId = null;
-let streamAttempt = 0;
+let swRegistration = null;
+let pendingPersist = null;
+let persistTimer = null;
+let persistInFlight = false;
+let persistRetryTimer = null;
+let persistRetryDelay = 1000;
 
 const SEARCH_TYPES = ['song', 'album', 'playlist', 'artist'];
 let searchType = 'song';
@@ -244,151 +252,16 @@ function sizedThumbnail(url, displayPx) {
   return url;
 }
 
-function stateWithQueue(state, queue, currentIndex, isPlaying) {
-  const index =
-    queue.length === 0
-      ? -1
-      : Math.min(Math.max(currentIndex, 0), queue.length - 1);
-  return {
-    ...state,
-    queue,
-    currentIndex: index,
-    isPlaying: index < 0 ? false : Boolean(isPlaying),
-    currentTrack: index >= 0 ? queue[index] || null : null,
-    updatedAt: new Date().toISOString(),
-  };
-}
-
-function normalizeClientTrack(track) {
-  const artists = Array.isArray(track.artists)
-    ? track.artists
-        .map((artist) => String(artist || '').trim())
-        .filter(Boolean)
-        .slice(0, 20)
-    : [];
-  return {
-    videoId: String(track.videoId || ''),
-    title: String(track.title || '').trim().slice(0, 500),
-    artists: artists.length > 0 ? artists : ['Unknown artist'],
-    album:
-      typeof track.album === 'string' && track.album.trim()
-        ? track.album.trim().slice(0, 500)
-        : null,
-    duration: Number.isFinite(Number(track.duration))
-      ? Math.max(0, Math.round(Number(track.duration)))
-      : 0,
-    thumbnail:
-      typeof track.thumbnail === 'string' && track.thumbnail.startsWith('http')
-        ? track.thumbnail
-        : null,
-  };
-}
-
-function optimisticAdd(state, track, playNext = false) {
-  const queue = state.queue.slice();
-  let insertAt = queue.length;
-  if (playNext && state.currentIndex >= 0) insertAt = state.currentIndex + 1;
-  queue.splice(insertAt, 0, track);
-  const currentIndex = state.queue.length === 0 ? 0 : state.currentIndex;
-  return stateWithQueue(state, queue, currentIndex, state.isPlaying);
-}
-
-function optimisticRemove(state, index) {
-  if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) {
-    return state;
-  }
-  const queue = state.queue.slice();
-  queue.splice(index, 1);
-  let currentIndex = state.currentIndex;
-  let isPlaying = state.isPlaying;
-  if (queue.length === 0) {
-    currentIndex = -1;
-    isPlaying = false;
-  } else if (index < currentIndex) {
-    currentIndex -= 1;
-  } else if (index === currentIndex) {
-    currentIndex = Math.min(currentIndex, queue.length - 1);
-    isPlaying = false;
-  }
-  return stateWithQueue(state, queue, currentIndex, isPlaying);
-}
-
-function optimisticMove(state, from, to) {
-  const length = state.queue.length;
+function stateTrack(state) {
   if (
-    !Number.isInteger(from) ||
-    !Number.isInteger(to) ||
-    from < 0 ||
-    from >= length ||
-    to < 0 ||
-    to >= length ||
-    from === to
+    !state ||
+    !Array.isArray(state.queue) ||
+    state.currentIndex < 0 ||
+    state.currentIndex >= state.queue.length
   ) {
-    return state;
-  }
-  const queue = state.queue.slice();
-  const currentTrack = queue[state.currentIndex];
-  const [item] = queue.splice(from, 1);
-  queue.splice(to, 0, item);
-  let currentIndex = state.currentIndex;
-  if (currentTrack) {
-    const movedCurrentIndex = queue.indexOf(currentTrack);
-    if (movedCurrentIndex >= 0) currentIndex = movedCurrentIndex;
-  }
-  return stateWithQueue(state, queue, currentIndex, state.isPlaying);
-}
-
-function optimisticSelect(state, index, playing = true) {
-  if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) {
-    return state;
-  }
-  return stateWithQueue(state, state.queue, index, playing);
-}
-
-function optimisticSetPlaying(state, playing) {
-  return stateWithQueue(
-    state,
-    state.queue,
-    state.currentIndex,
-    state.queue.length === 0 ? false : playing,
-  );
-}
-
-function optimisticNext(state) {
-  if (state.queue.length === 0) return state;
-  if (state.currentIndex < state.queue.length - 1) {
-    return stateWithQueue(state, state.queue, state.currentIndex + 1, true);
-  }
-  return stateWithQueue(state, state.queue, state.currentIndex, false);
-}
-
-function optimisticPrevious(state) {
-  if (state.queue.length === 0) return state;
-  if (state.currentIndex > 0) {
-    return stateWithQueue(state, state.queue, state.currentIndex - 1, true);
-  }
-  return state;
-}
-
-function optimisticClear(state) {
-  return stateWithQueue(state, [], -1, false);
-}
-
-async function commitOptimistic(optimisticState, request, previous = appState) {
-  handleState(optimisticState);
-  try {
-    const state = await request();
-    handleState(state);
-    return state;
-  } catch (error) {
-    handleState(previous);
-    if (error.code !== 'ABORTED') showHint(error.message);
     return null;
   }
-}
-
-function currentTrack() {
-  return appState.currentTrack || null;
+  return state.queue[state.currentIndex] || null;
 }
 
 function trackMetaText(track) {
@@ -402,8 +275,8 @@ function setPlayerStatus(text, state) {
   playerStatus.dataset.state = state || 'idle';
 }
 
-function updateSeekUi() {
-  const track = currentTrack();
+function updateSeekUi(state = appState, info = {}) {
+  const track = stateTrack(state);
   if (!track) {
     seekBar.value = '0';
     seekBar.disabled = true;
@@ -414,13 +287,17 @@ function updateSeekUi() {
   const duration =
     Number.isFinite(audio.duration) && audio.duration > 0
       ? audio.duration
-      : track.duration > 0
-        ? track.duration
-        : 0;
+      : Number.isFinite(info.duration) && info.duration > 0
+        ? info.duration
+        : track.duration > 0
+          ? track.duration
+          : 0;
   const current =
-    Number.isFinite(audio.currentTime) && audio.currentTime > 0
-      ? audio.currentTime
-      : 0;
+    Number.isFinite(state.currentTime)
+      ? state.currentTime
+      : Number.isFinite(info.currentTime)
+        ? info.currentTime
+        : 0;
   if (!isSeeking) {
     currentTimeEl.textContent = formatTime(current);
     seekBar.value =
@@ -432,120 +309,8 @@ function updateSeekUi() {
   seekBar.disabled = duration <= 0;
 }
 
-function resetSeekUi(track) {
-  isSeeking = false;
-  seekBar.value = '0';
-  currentTimeEl.textContent = '0:00';
-  durationTimeEl.textContent = track ? formatTime(track.duration || 0) : '0:00';
-  seekBar.disabled = !track || !(track.duration > 0);
-}
-
-function setSuppressed(ms = 300) {
-  suppressAudioEvents = true;
-  if (suppressTimer) clearTimeout(suppressTimer);
-  suppressTimer = setTimeout(() => {
-    suppressAudioEvents = false;
-    suppressTimer = null;
-  }, ms);
-}
-
-function clearLoadingWatch() {
-  if (loadingWatchTimer) {
-    clearTimeout(loadingWatchTimer);
-    loadingWatchTimer = null;
-  }
-  loadingWatchVideoId = null;
-}
-
-function startLoadingWatch(videoId) {
-  clearLoadingWatch();
-  loadingWatchVideoId = videoId;
-  loadingWatchTimer = setTimeout(() => {
-    loadingWatchTimer = null;
-    if (loadedVideoId !== loadingWatchVideoId) return;
-    if (audio.readyState >= 3 || (!audio.paused && !audio.ended)) return;
-    setPlayerStatus(
-      'Preparing audio… (conversion may be required)',
-      'loading',
-    );
-    btnRetry.hidden = false;
-    showHint(
-      'Still preparing audio. Tracks that need conversion can take a while — use Retry audio if it stalls.',
-    );
-  }, 4000);
-}
-
-function reloadCurrentAudio() {
-  const track = currentTrack();
-  if (!track || !loadedVideoId) return;
-  clearLoadingWatch();
-  btnRetry.hidden = true;
-  showHint('');
-  streamAttempt += 1;
-  resetSeekUi(track);
-  setPlayerStatus('Loading…', 'loading');
-  audio.src = withToken(
-    `/api/stream/${loadedVideoId}?retry=${streamAttempt}`,
-  );
-  audio.load();
-  startLoadingWatch(loadedVideoId);
-  if (appState.isPlaying) {
-    setSuppressed(500);
-    audio.play().catch(() => {
-      setPlayerStatus('Paused', 'paused');
-      showHint(
-        'Browser blocked autoplay. Tap the audio controls or Play to start.',
-      );
-    });
-  }
-}
-
-function applyStateToAudio(state) {
-  const track = state.currentTrack;
-
-  if (track) {
-    if (loadedVideoId !== track.videoId) {
-      clearLoadingWatch();
-      btnRetry.hidden = true;
-      streamAttempt = 0;
-      setSuppressed(800);
-      loadedVideoId = track.videoId;
-      resetSeekUi(track);
-      setPlayerStatus('Loading…', 'loading');
-      audio.src = withToken(`/api/stream/${track.videoId}`);
-      audio.load();
-      startLoadingWatch(track.videoId);
-    }
-  } else if (loadedVideoId !== null) {
-    clearLoadingWatch();
-    btnRetry.hidden = true;
-    setSuppressed(300);
-    loadedVideoId = null;
-    audio.removeAttribute('src');
-    audio.load();
-    resetSeekUi(null);
-    setPlayerStatus('Idle', 'idle');
-  }
-
-  if (state.isPlaying && track) {
-    if (audio.paused) {
-      setSuppressed(500);
-      audio.play().catch(() => {
-        setPlayerStatus('Paused', 'paused');
-        showHint(
-          'Browser blocked autoplay. Tap the audio controls or Play to start.',
-        );
-      });
-    }
-  } else if (!audio.paused) {
-    setSuppressed(300);
-    audio.pause();
-    if (track) setPlayerStatus('Paused', 'paused');
-  }
-}
-
 function renderNowPlaying(state) {
-  const track = state.currentTrack;
+  const track = stateTrack(state);
   if (!track) {
     currentTitle.textContent = 'Nothing playing';
     currentArtists.textContent = 'Add a track from search to begin.';
@@ -578,7 +343,7 @@ function renderNowPlaying(state) {
   btnPrev.disabled = !track || state.currentIndex <= 0;
   btnNext.disabled = !track || state.currentIndex >= state.queue.length - 1;
   btnClear.disabled = state.queue.length === 0;
-  updateSeekUi();
+  updateSeekUi(state);
 }
 
 function createQueueRow() {
@@ -595,7 +360,7 @@ function createQueueRow() {
   titleButton.appendChild(refs.title);
   titleButton.addEventListener('click', () => {
     const index = Number(li.dataset.index);
-    if (Number.isInteger(index) && index >= 0) void playIndex(index);
+    if (Number.isInteger(index) && index >= 0) playIndex(index);
   });
   refs.info.appendChild(titleButton);
   refs.sub = el('div', 'queue-sub');
@@ -609,7 +374,7 @@ function createQueueRow() {
   refs.moveUp.title = 'Move up';
   refs.moveUp.addEventListener('click', () => {
     const index = Number(li.dataset.index);
-    if (Number.isInteger(index) && index > 0) void moveTrack(index, index - 1);
+    if (Number.isInteger(index) && index > 0) moveTrack(index, index - 1);
   });
   actions.appendChild(refs.moveUp);
 
@@ -619,7 +384,7 @@ function createQueueRow() {
   refs.moveDown.addEventListener('click', () => {
     const index = Number(li.dataset.index);
     if (Number.isInteger(index) && index >= 0) {
-      void moveTrack(index, index + 1);
+      moveTrack(index, index + 1);
     }
   });
   actions.appendChild(refs.moveDown);
@@ -628,7 +393,7 @@ function createQueueRow() {
   refs.remove.type = 'button';
   refs.remove.addEventListener('click', () => {
     const index = Number(li.dataset.index);
-    if (Number.isInteger(index) && index >= 0) void removeTrack(index);
+    if (Number.isInteger(index) && index >= 0) removeTrack(index);
   });
   actions.appendChild(refs.remove);
   li.appendChild(actions);
@@ -647,10 +412,7 @@ function updateQueueRow(li, track, index, isCurrent, queueLength) {
   const title = track.title || '';
   if (refs.title.textContent !== title) refs.title.textContent = title;
 
-  const subText = [
-    trackMetaText(track),
-    formatDuration(track.duration),
-  ]
+  const subText = [trackMetaText(track), formatDuration(track.duration)]
     .filter(Boolean)
     .join(' · ');
   if (refs.sub.textContent !== subText) refs.sub.textContent = subText;
@@ -674,9 +436,7 @@ function updateQueueRow(li, track, index, isCurrent, queueLength) {
     refs.remove.setAttribute('aria-label', removeLabel);
   }
 
-  const thumbSrc = track.thumbnail
-    ? sizedThumbnail(track.thumbnail, 44)
-    : '';
+  const thumbSrc = track.thumbnail ? sizedThumbnail(track.thumbnail, 44) : '';
   if (thumbSrc) {
     if (!refs.thumb) {
       const img = el('img', 'queue-thumb');
@@ -716,10 +476,7 @@ function renderQueue(state) {
 
   const existing = new Map();
   for (const child of Array.from(queueList.children)) {
-    if (
-      child.classList.contains('queue-item') &&
-      child.dataset.queueKey
-    ) {
+    if (child.classList.contains('queue-item') && child.dataset.queueKey) {
       existing.set(child.dataset.queueKey, child);
     }
   }
@@ -755,18 +512,183 @@ function renderQueue(state) {
   }
 }
 
-function handleState(state) {
-  if (!state) return;
-  appState = state;
+function renderAll(state = appState) {
   renderNowPlaying(state);
   renderQueue(state);
-  applyStateToAudio(state);
+}
+
+function mediaArtworkUrl(track) {
+  if (!track || !track.thumbnail) return '';
+  const sized = sizedThumbnail(track.thumbnail, 512);
+  try {
+    const parsed = new URL(sized, window.location.origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    // Same-origin proxy keeps lock-screen artwork reliable and avoids
+    // exposing cross-origin thumbnail hosts to the system media UI.
+    return withToken(`/api/artwork?url=${encodeURIComponent(parsed.toString())}`);
+  } catch {
+    return '';
+  }
+}
+
+function schedulePersist(snapshot, revision) {
+  pendingPersist = { snapshot, revision };
+  if (persistInFlight || persistRetryTimer || authRequired) return;
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void sendPersist(false);
+  }, 200);
+}
+
+async function sendPersist(keepalive = false) {
+  if (persistInFlight || !pendingPersist || authRequired) return;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  const request = pendingPersist;
+  pendingPersist = null;
+  persistInFlight = true;
+  const body = JSON.stringify(request.snapshot);
+  const canKeepAlive = keepalive && body.length < 60000;
+  try {
+    const response = await fetch(withToken('/api/state/sync'), {
+      method: 'POST',
+      ...(canKeepAlive ? { keepalive: true } : {}),
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+      },
+      body,
+    });
+    if (response.status === 401) {
+      if (!pendingPersist || request.revision >= pendingPersist.revision) {
+        pendingPersist = request;
+      }
+      setAuthRequired(true);
+      return;
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    setOffline(false);
+    player.acknowledgePersist(request.revision, data);
+    persistRetryDelay = 1000;
+    if (pendingPersist) {
+      schedulePersist(pendingPersist.snapshot, pendingPersist.revision);
+    }
+  } catch (error) {
+    if (!pendingPersist || request.revision >= pendingPersist.revision) {
+      pendingPersist = request;
+    }
+    if (!(error && error.message === 'auth')) {
+      if (error instanceof TypeError) setOffline(true);
+      if (!persistRetryTimer && !authRequired) {
+        const delay = persistRetryDelay;
+        persistRetryDelay = Math.min(persistRetryDelay * 2, 15000);
+        persistRetryTimer = setTimeout(() => {
+          persistRetryTimer = null;
+          if (pendingPersist) void sendPersist(false);
+        }, delay);
+      }
+    }
+  } finally {
+    persistInFlight = false;
+    if (pendingPersist && !persistRetryTimer && !persistTimer && !authRequired) {
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        void sendPersist(false);
+      }, 0);
+    }
+  }
+}
+
+function flushPersist(keepalive = false) {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (keepalive && persistRetryTimer) {
+    clearTimeout(persistRetryTimer);
+    persistRetryTimer = null;
+  }
+  void sendPersist(keepalive);
+}
+
+function maybeActivateUpdate() {
+  if (!swRegistration?.waiting) return;
+  if (player?.getState().isPlaying) return;
+  try {
+    swRegistration.waiting.postMessage({ type: 'SKIP_WAITING' });
+  } catch {
+    // ignore
+  }
+}
+
+mediaSessionController = createMediaSessionController({
+  mediaSession:
+    typeof navigator !== 'undefined' ? navigator.mediaSession : undefined,
+  baseUrl: window.location.href,
+});
+
+player = createPlayer({
+  activeAudio: audio,
+  standbyAudio: nextAudio,
+  streamUrl: (videoId, options = {}) =>
+    withToken(
+      `/api/stream/${encodeURIComponent(videoId)}${
+        options.retry ? `?retry=${options.retry}` : ''
+      }`,
+    ),
+  artworkUrl: mediaArtworkUrl,
+  mediaSession: mediaSessionController,
+  onStateChange(state) {
+    appState = state;
+    renderAll(state);
+    maybeActivateUpdate();
+  },
+  onTimeUpdate(state, info) {
+    appState = state;
+    updateSeekUi(state, info);
+  },
+  onStatus(status) {
+    setPlayerStatus(status.text, status.state);
+    btnRetry.hidden = !status.canRetry;
+  },
+  onHint(text) {
+    showHint(text);
+  },
+  onPersist(snapshot, revision) {
+    schedulePersist(snapshot, revision);
+  },
+});
+
+appState = player.getState();
+renderAll(appState);
+setPlayerStatus('Idle', 'idle');
+
+function applyServerStateSnapshot(state) {
+  if (!state) return false;
+  const result = player.applyServerSnapshot(state);
+  if (!result.adopted && result.reason === 'unchanged') {
+    // Server has no newer information; keep the current UI.
+  }
+  return result.adopted;
 }
 
 async function refreshState() {
   if (authRequired) return false;
   try {
-    handleState(await api('/api/state'));
+    const state = await api('/api/state');
+    applyServerStateSnapshot(state);
     return true;
   } catch (error) {
     if (error.code !== 'UNAUTHORIZED' && error.code !== 'NETWORK') {
@@ -776,80 +698,24 @@ async function refreshState() {
   }
 }
 
-async function playIndex(index) {
+function playIndex(index) {
   showHint('');
-  await commitOptimistic(
-    optimisticSelect(appState, index, true),
-    () =>
-      api('/api/player/play', {
-        method: 'POST',
-        body: JSON.stringify({ index }),
-      }),
-  );
+  void player.select(index);
 }
 
-async function removeTrack(index) {
+function removeTrack(index) {
   showHint('');
-  await commitOptimistic(
-    optimisticRemove(appState, index),
-    () => api(`/api/queue/${index}`, { method: 'DELETE' }),
-  );
+  player.removeTrack(index);
 }
 
-async function moveTrack(from, to) {
+function moveTrack(from, to) {
   showHint('');
-  await commitOptimistic(
-    optimisticMove(appState, from, to),
-    () =>
-      api('/api/queue/move', {
-        method: 'POST',
-        body: JSON.stringify({ from, to }),
-      }),
-  );
+  player.moveTrack(from, to);
 }
 
-async function addTrack(track, playNow) {
+function addTrack(track, playNow) {
   showHint('');
-  const previous = appState;
-  const clientTrack = normalizeClientTrack(track);
-  let optimistic = optimisticAdd(previous, clientTrack, false);
-  if (playNow) {
-    let playIndexValue = -1;
-    for (let index = 0; index < optimistic.queue.length; index += 1) {
-      if (optimistic.queue[index] === clientTrack) playIndexValue = index;
-    }
-    if (playIndexValue >= 0) {
-      optimistic = optimisticSelect(optimistic, playIndexValue, true);
-    }
-  }
-  handleState(optimistic);
-  try {
-    let state = await api('/api/queue', {
-      method: 'POST',
-      body: JSON.stringify({ track }),
-    });
-    if (playNow) {
-      const index = state.queue
-        .map((item) => item.videoId)
-        .lastIndexOf(track.videoId);
-      if (index >= 0) {
-        try {
-          state = await api('/api/player/play', {
-            method: 'POST',
-            body: JSON.stringify({ index }),
-          });
-        } catch (error) {
-          handleState(state);
-          showHint(error.message);
-          return;
-        }
-      }
-    }
-    handleState(state);
-  } catch (error) {
-    handleState(previous);
-    showHint(error.message);
-  }
+  return player.addTrack(track, { playNow });
 }
 
 function buildArtNode(url, size = 44) {
@@ -1377,25 +1243,26 @@ async function addCollection(entity, playNow) {
     btn.disabled = true;
   }
   try {
-    const data = await api('/api/queue/collection', {
+    const data = await api('/api/collections/tracks', {
       method: 'POST',
       body: JSON.stringify({
         type: entity.type,
         id: entity.id,
-        playNow: Boolean(playNow),
       }),
     });
-    handleState(data);
+    const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+    const addedCount = tracks.length;
+    player.addTracks(tracks, { playNow: Boolean(playNow) });
     if (data.truncated) {
       showHint(
-        `Collection was larger than ${data.addedCount} tracks; added the first ${data.addedCount}.`,
+        `Collection was larger than ${addedCount} tracks; added the first ${addedCount}.`,
       );
     } else {
       showHint('');
     }
     if (detail?.statusEl) {
-      detail.statusEl.textContent = `Added ${data.addedCount} track${
-        data.addedCount === 1 ? '' : 's'
+      detail.statusEl.textContent = `Added ${addedCount} track${
+        addedCount === 1 ? '' : 's'
       }`;
     }
   } catch (error) {
@@ -1654,7 +1521,7 @@ function connectEvents() {
     sseConnected = true;
     lastSseEventAt = Date.now();
     try {
-      handleState(JSON.parse(event.data));
+      applyServerStateSnapshot(JSON.parse(event.data));
     } catch {
       // ignore malformed event
     }
@@ -1694,47 +1561,56 @@ function initPolling() {
   }, 10_000);
 }
 
-document.addEventListener('visibilitychange', () => {
+function reconcileAfterForeground() {
   if (document.hidden) return;
+  player.reconcileFromAudio();
+  appState = player.getState();
+  renderAll(appState);
+  updateSeekUi(appState);
+  flushPersist(false);
   void refreshHealth();
   if (!authRequired) {
     void refreshState();
     ensureEvents();
   }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    flushPersist(true);
+    return;
+  }
+  reconcileAfterForeground();
+});
+window.addEventListener('pageshow', () => {
+  reconcileAfterForeground();
+});
+window.addEventListener('pagehide', () => {
+  flushPersist(true);
 });
 
-btnToggle.addEventListener('click', async () => {
+btnToggle.addEventListener('click', () => {
   showHint('');
-  const path = appState.isPlaying ? '/api/player/pause' : '/api/player/play';
-  await commitOptimistic(
-    optimisticSetPlaying(appState, !appState.isPlaying),
-    () => api(path, { method: 'POST' }),
-  );
+  void player.toggle();
 });
 
-btnNext.addEventListener('click', async () => {
+btnNext.addEventListener('click', () => {
   showHint('');
-  await commitOptimistic(optimisticNext(appState), () =>
-    api('/api/player/next', { method: 'POST' }),
-  );
+  void player.next();
 });
 
-btnPrev.addEventListener('click', async () => {
+btnPrev.addEventListener('click', () => {
   showHint('');
-  await commitOptimistic(optimisticPrevious(appState), () =>
-    api('/api/player/previous', { method: 'POST' }),
-  );
+  void player.previous();
 });
 
-btnClear.addEventListener('click', async () => {
+btnClear.addEventListener('click', () => {
   showHint('');
-  await commitOptimistic(optimisticClear(appState), () =>
-    api('/api/queue/clear', { method: 'POST' }),
-  );
+  player.clear();
 });
 
 btnRetry.addEventListener('click', () => {
-  reloadCurrentAudio();
+  void player.retry();
 });
 
 searchForm.addEventListener('submit', doSearch);
@@ -1762,26 +1638,30 @@ tokenForm.addEventListener('submit', (event) => {
   window.location.reload();
 });
 
+function seekDuration() {
+  if (Number.isFinite(audio.duration) && audio.duration > 0) {
+    return audio.duration;
+  }
+  const track = stateTrack(appState);
+  return track && track.duration > 0 ? track.duration : 0;
+}
+
 seekBar.addEventListener('input', () => {
   isSeeking = true;
-  const duration = audio.duration;
-  if (Number.isFinite(duration) && duration > 0) {
+  const duration = seekDuration();
+  if (duration > 0) {
     const target = (Number(seekBar.value) / 1000) * duration;
     currentTimeEl.textContent = formatTime(target);
   }
 });
 
 seekBar.addEventListener('change', () => {
-  const duration = audio.duration;
-  if (Number.isFinite(duration) && duration > 0) {
-    const target = (Number(seekBar.value) / 1000) * duration;
-    try {
-      audio.currentTime = target;
-    } catch {
-      // ignore seek failures on unloaded streams
-    }
-  }
+  const duration = seekDuration();
   isSeeking = false;
+  if (duration > 0) {
+    const target = (Number(seekBar.value) / 1000) * duration;
+    player.seek(target);
+  }
   updateSeekUi();
 });
 
@@ -1792,91 +1672,50 @@ seekBar.addEventListener('blur', () => {
   }
 });
 
-audio.addEventListener('loadstart', () => {
-  if (!audio.src) return;
-  setPlayerStatus('Loading…', 'loading');
-});
-
-audio.addEventListener('waiting', () => {
-  if (audio.src) setPlayerStatus('Buffering…', 'loading');
-});
-
-audio.addEventListener('stalled', () => {
-  if (audio.src) setPlayerStatus('Buffering…', 'loading');
-});
-
-audio.addEventListener('canplay', () => {
-  clearLoadingWatch();
-  btnRetry.hidden = true;
-  if (hint.textContent.startsWith('Still preparing audio')) showHint('');
-  updateSeekUi();
-  if (!audio.paused) setPlayerStatus('Playing', 'playing');
-  else if (appState.isPlaying) setPlayerStatus('Ready', 'ready');
-});
-
-audio.addEventListener('playing', () => {
-  clearLoadingWatch();
-  btnRetry.hidden = true;
-  if (hint.textContent.startsWith('Still preparing audio')) showHint('');
-  updateSeekUi();
-  setPlayerStatus('Playing', 'playing');
-});
-
-audio.addEventListener('durationchange', updateSeekUi);
-audio.addEventListener('loadedmetadata', updateSeekUi);
-audio.addEventListener('timeupdate', updateSeekUi);
-
-audio.addEventListener('play', () => {
-  if (suppressAudioEvents) return;
-  if (!appState.isPlaying) {
-    void api('/api/player/play', { method: 'POST' })
-      .then(handleState)
-      .catch((error) => showHint(error.message));
-  }
-});
-
-audio.addEventListener('pause', () => {
-  if (audio.ended) return;
-  if (appState.currentTrack && audio.src) {
-    setPlayerStatus('Paused', 'paused');
-  }
-  if (suppressAudioEvents) return;
-  if (appState.isPlaying) {
-    void api('/api/player/pause', { method: 'POST' })
-      .then(handleState)
-      .catch((error) => showHint(error.message));
-  }
-});
-
-audio.addEventListener('ended', () => {
-  setPlayerStatus('Ended', 'idle');
-  void api('/api/player/ended', { method: 'POST' })
-    .then(handleState)
-    .catch((error) => showHint(error.message));
-});
-
-audio.addEventListener('error', () => {
-  if (!audio.src) return;
-  clearLoadingWatch();
-  const code = audio.error ? ` (code ${audio.error.code})` : '';
-  setPlayerStatus('Playback error', 'error');
-  btnRetry.hidden = !currentTrack();
-  showHint(
-    `Audio playback failed${code}. Use Retry audio or check server logs/health. If AUTH_TOKEN is set, reopen this page with a valid token.`,
-  );
-  void refreshHealth();
-});
-
 window.addEventListener('online', () => {
   void refreshHealth();
   void refreshState();
   ensureEvents();
+  flushPersist(false);
 });
 window.addEventListener('offline', () => {
   setOffline(true);
 });
 
+function registerServiceWorker() {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return;
+  }
+  try {
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then((registration) => {
+        swRegistration = registration;
+        maybeActivateUpdate();
+        registration.addEventListener?.('updatefound', () => {
+          const installing = registration.installing;
+          if (!installing) return;
+          installing.addEventListener?.('statechange', () => {
+            if (
+              installing.state === 'installed' &&
+              navigator.serviceWorker.controller
+            ) {
+              maybeActivateUpdate();
+            }
+          });
+        });
+      })
+      .catch(() => {
+        // Service workers require HTTPS (or localhost). Plain LAN HTTP still
+        // works as a normal web client.
+      });
+  } catch {
+    // ignore unsupported environments
+  }
+}
+
 async function init() {
+  registerServiceWorker();
   await refreshHealth();
   if (!authRequired) {
     void refreshState();
