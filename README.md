@@ -54,6 +54,22 @@ npm run build
 npm run start:prod
 ```
 
+## iPhone / Home Screen PWA
+
+The web client is an installable PWA with client-owned queue/playback, next-track
+preload, Lock Screen controls/metadata and a phone-first player layout. Install
+from Safari over **HTTPS** with a trusted certificate (reverse proxy or
+Tailscale): open the URL (use `?token=YOUR_TOKEN` once if `AUTH_TOKEN` is set),
+tap **Share → Add to Home Screen**, then launch from the new icon.
+
+- Playback still requires the phone to be able to reach the running server;
+  there is no offline music library.
+- Plain `http://<lan-ip>:26539` works as a normal web page but does not enable
+  service-worker/installable PWA features.
+- Background/lock-screen behaviour must be verified on the target iPhone; see
+  [Phone PWA](docs/pwa.md) for HTTPS setup, install steps, the real-device
+  checklist and known iOS limits.
+
 ## Documentation
 
 - [Documentation index](docs/README.md)
@@ -63,3 +79,4 @@ npm run start:prod
 - [Architecture](docs/architecture.md)
 - [Performance](docs/performance.md) — opt-in benchmarks and baselines under `perf/`
 - [Security and operations](docs/operations.md)
+- [Phone PWA and background playback](docs/pwa.md)

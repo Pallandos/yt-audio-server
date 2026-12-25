@@ -41,9 +41,11 @@ Codes currently in use:
 
 - `UNAUTHORIZED` (401)
 - `BAD_JSON`, `BAD_INDEX`, `BAD_TRACK`, `BAD_QUERY`, `BAD_VIDEO_ID`,
-  `BAD_COLLECTION`, `BAD_COLLECTION_ID`, `BAD_CONTINUATION` (400)
+  `BAD_COLLECTION`, `BAD_COLLECTION_ID`, `BAD_CONTINUATION`, `BAD_STATE`,
+  `BAD_ARTWORK_URL` (400)
 - `TRACK_NOT_FOUND` (404)
 - `TRACK_NOT_PLAYABLE`, `NO_AUDIO_FORMAT`, `EMPTY_COLLECTION` (422)
+- `ARTWORK_TOO_LARGE` (413)
 - `YT_UNAVAILABLE` (503)
 - `YT_SEARCH_FAILED`, `YT_INFO_FAILED`, `YT_COLLECTION_FAILED`,
   `DECIPHER_FAILED`, `UPSTREAM_FAILED`, `UPSTREAM_EMPTY`,
@@ -55,14 +57,17 @@ Codes currently in use:
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | Server status, YouTube init state, cookie/PoToken flags, ffmpeg availability, current track. |
-| `GET` | `/api/state` | Full player state: queue, current index/track, `isPlaying`. |
+| `GET` | `/api/state` | Saved player snapshot: queue, current index/track, `isPlaying`, `currentTime`. |
+| `POST` | `/api/state/sync` | Idempotently replace the saved snapshot with `{ queue, currentIndex, isPlaying?, currentTime? }`. |
 | `GET` | `/api/queue` | Alias of `/api/state`. |
 | `GET` | `/api/search?q=...&type=...` | Search YouTube Music songs (default) or albums, playlists and artists; returns normalized results. |
 | `GET` | `/api/albums/:id` | Album metadata and tracks. |
 | `GET` | `/api/playlists/:id` | Playlist metadata, a page of tracks and an optional `continuation`. |
 | `GET` | `/api/artists/:id` | Artist metadata, top songs and album cards. |
 | `POST` | `/api/queue` | Add `{ "track": Track }` or `{ "videoId": "..." }`; optional `playNext: true`. |
+| `POST` | `/api/collections/tracks` | Resolve `{ "type": ..., "id": "..." }` to `{ tracks, truncated }` without mutating the queue. |
 | `POST` | `/api/queue/collection` | Add or play all tracks from `{ "type": "album"\|"playlist"\|"artist", "id": "...", "playNow"?: true }`. |
+| `GET` | `/api/artwork?url=...` | Same-origin proxy for allowlisted YouTube thumbnail hosts (for Media Session artwork). |
 | `DELETE` | `/api/queue/:index` | Remove a queue entry. |
 | `POST` | `/api/queue/move` | Move `{ "from": n, "to": m }`. |
 | `POST` | `/api/queue/clear` | Clear the queue. |
@@ -75,12 +80,17 @@ Codes currently in use:
 | `GET` | `/api/stream/:videoId` | Audio-only stream; supports a single `Range: bytes=...` request. |
 
 Static routes: `/` (`index.html`, `Cache-Control: no-cache` with ETag),
-`/app.js`, `/style.css` (versioned with `?v=<content-hash>` from the HTML get
-`Cache-Control: public, max-age=31536000, immutable`; unversioned requests use
-`no-cache`), and `/favicon.ico` (204). Text assets support ETag/`If-None-Match`
-304 validation and gzip when `Accept-Encoding: gzip`; audio is never
-compressed. If the web UI files are missing, `/` returns 500 and the asset
-routes return 404.
+`/app.js`, `/style.css` and the web client ES modules (`/player-core.js`,
+`/player.js`, `/loop-guard.js`, `/media-session.js`), `/manifest.webmanifest`
+(`application/manifest+json`), `/sw.js` (`text/javascript`, `no-cache`,
+`Service-Worker-Allowed: /`, body versioned with a hash of the web assets),
+`/icons/*.png` (192/512/maskable/apple-touch icon images), and `/favicon.ico`
+(204). `/app.js` and `/style.css` are versioned with `?v=<content-hash>` from
+the HTML and get `Cache-Control: public, max-age=31536000, immutable`;
+unversioned static files use `no-cache` with ETag revalidation. Text assets
+support `If-None-Match` 304 and gzip when `Accept-Encoding: gzip`; images and
+audio are never compressed. If the web UI files are missing, `/` returns 500
+and missing asset routes return 404.
 
 ### State payload
 
@@ -101,10 +111,37 @@ events all use the same payload: the session state plus `currentTrack`:
   ],
   "currentIndex": 0,
   "isPlaying": false,
+  "currentTime": 42.5,
   "updatedAt": "2026-01-01T00:00:00.000Z",
   "currentTrack": { "...": "same Track shape or null" }
 }
 ```
+
+The built-in web client (and any client that owns live playback) persists its
+complete local snapshot through `POST /api/state/sync` instead of calling the
+individual queue/player mutation endpoints. `currentTime` is seconds and is
+clamped to the selected track duration; an empty queue forces `currentIndex:
+-1` and `isPlaying: false`. Repeating the same snapshot is a no-op (no change
+event/SSE broadcast). On server restart and cold client start the saved queue
+and position are restored with playback paused. The legacy mutation endpoints
+below remain available for API clients and backwards compatibility.
+
+### State sync
+
+`POST /api/state/sync` accepts:
+
+```json
+{
+  "queue": [Track],
+  "currentIndex": 0,
+  "isPlaying": true,
+  "currentTime": 42.5
+}
+```
+
+`queue` and `currentIndex` are required; `isPlaying` and `currentTime` are
+optional. Invalid tracks/body return `400 BAD_STATE`. The response is the normal
+state payload (including `currentTrack`).
 
 A `Track` has `videoId` (11 characters matching `[A-Za-z0-9_-]`), `title`,
 `artists` (string array, defaults to `["Unknown artist"]`), optional
@@ -202,7 +239,32 @@ Collection detail endpoints require the YouTube client and return
   includes albums and singles; both can be empty.
 - Album, playlist and artist detail responses are briefly cached per runtime.
 
+### Collections (resolve only)
+
+`POST /api/collections/tracks` accepts `{ "type": "album"|"playlist"|"artist",
+"id": "..." }` and returns `{ "tracks": Track[], "truncated": boolean }` without
+modifying the server snapshot. It uses the same collection resolution rules,
+500-track cap and errors (`400 BAD_COLLECTION`, `400 BAD_COLLECTION_ID`,
+`422 EMPTY_COLLECTION`, `503 YT_UNAVAILABLE`, `502 YT_COLLECTION_FAILED`) as
+`POST /api/queue/collection`. The built-in web client calls this endpoint and
+adds the returned tracks to its client-owned queue locally.
+
+### Artwork proxy
+
+`GET /api/artwork?url=<encoded https URL>` fetches an image only from
+allowlisted thumbnail hosts (`googleusercontent.com`, `ytimg.com`, `ggpht.com`,
+`youtube.com` subdomains, http/https), rejects non-images and images over 5 MiB,
+and returns the bytes with the upstream image content type and
+`Cache-Control: private, max-age=3600`. It exists so Media Session/Lock Screen
+artwork can use an absolute same-origin URL (with the query token when auth is
+enabled). Invalid/unsupported URLs return `400 BAD_ARTWORK_URL`; upstream
+failures return `502 ARTWORK_FAILED`; oversized images return `413
+ARTWORK_TOO_LARGE`.
+
 ### Queue mutations
+
+These routes mutate the shared server snapshot for API clients that do not own
+a live queue. The web client uses `/api/state/sync` (above) instead.
 
 `POST /api/queue` accepts `{ "track": Track }` or `{ "videoId": "..." }`, with
 optional `playNext: true`.

@@ -51,6 +51,20 @@ const bannerMessage = $('bannerMessage');
 const tokenForm = $('tokenForm');
 const tokenInput = $('tokenInput');
 const btnRetry = $('btnRetry');
+const btnClosePlayer = $('btnClosePlayer');
+const playerBackdrop = $('playerBackdrop');
+const miniOpen = $('miniOpen');
+const miniThumb = $('miniThumb');
+const miniArtPlaceholder = $('miniArtPlaceholder');
+const miniTitle = $('miniTitle');
+const miniArtists = $('miniArtists');
+const miniToggle = $('miniToggle');
+const miniProgressTrack = $('miniProgressTrack');
+const miniProgressFill = $('miniProgressFill');
+const mobileQueueCount = $('mobileQueueCount');
+const mobileNavButtons = Array.from(
+  document.querySelectorAll('.mobile-nav-btn[data-mobile-view]'),
+);
 
 let appState = {
   queue: [],
@@ -282,6 +296,7 @@ function updateSeekUi(state = appState, info = {}) {
     seekBar.disabled = true;
     currentTimeEl.textContent = '0:00';
     durationTimeEl.textContent = '0:00';
+    miniProgressFill.style.width = '0%';
     return;
   }
   const duration =
@@ -298,12 +313,11 @@ function updateSeekUi(state = appState, info = {}) {
       : Number.isFinite(info.currentTime)
         ? info.currentTime
         : 0;
+  const ratio = duration > 0 ? Math.min(Math.max(current / duration, 0), 1) : 0;
   if (!isSeeking) {
     currentTimeEl.textContent = formatTime(current);
-    seekBar.value =
-      duration > 0
-        ? String(Math.round(Math.min(current / duration, 1) * 1000))
-        : '0';
+    seekBar.value = String(Math.round(ratio * 1000));
+    miniProgressFill.style.width = `${(ratio * 100).toFixed(2)}%`;
   }
   durationTimeEl.textContent = formatTime(duration);
   seekBar.disabled = duration <= 0;
@@ -323,7 +337,7 @@ function renderNowPlaying(state) {
     currentArtists.textContent = (track.artists || []).join(', ');
     currentAlbum.textContent = track.album || '';
     const nowThumbSrc = track.thumbnail
-      ? sizedThumbnail(track.thumbnail, 96)
+      ? sizedThumbnail(track.thumbnail, 320)
       : '';
     if (nowThumbSrc) {
       if (currentThumb.getAttribute('src') !== nowThumbSrc) {
@@ -337,6 +351,36 @@ function renderNowPlaying(state) {
       artPlaceholder.hidden = false;
     }
   }
+
+  if (track) {
+    miniTitle.textContent = track.title;
+    miniArtists.textContent = (track.artists || []).join(', ');
+    const miniThumbSrc = track.thumbnail
+      ? sizedThumbnail(track.thumbnail, 88)
+      : '';
+    if (miniThumbSrc) {
+      if (miniThumb.getAttribute('src') !== miniThumbSrc) {
+        miniThumb.src = miniThumbSrc;
+      }
+      miniThumb.hidden = false;
+      miniArtPlaceholder.hidden = true;
+    } else {
+      miniThumb.hidden = true;
+      miniThumb.removeAttribute('src');
+      miniArtPlaceholder.hidden = false;
+    }
+    miniOpen.setAttribute('aria-label', `Open player: ${track.title}`);
+  } else {
+    miniTitle.textContent = 'Nothing playing';
+    miniArtists.textContent = 'Search to add music';
+    miniThumb.hidden = true;
+    miniThumb.removeAttribute('src');
+    miniArtPlaceholder.hidden = false;
+    miniOpen.setAttribute('aria-label', 'Open now playing');
+  }
+  miniToggle.textContent = state.isPlaying ? '❚❚' : '▶';
+  miniToggle.setAttribute('aria-label', state.isPlaying ? 'Pause' : 'Play');
+  miniToggle.disabled = !track;
 
   btnToggle.textContent = state.isPlaying ? 'Pause' : 'Play';
   btnToggle.disabled = !track;
@@ -459,6 +503,7 @@ function updateQueueRow(li, track, index, isCurrent, queueLength) {
 
 function renderQueue(state) {
   queueCount.textContent = String(state.queue.length);
+  mobileQueueCount.textContent = String(state.queue.length);
 
   if (state.queue.length === 0) {
     const first = queueList.firstElementChild;
@@ -1650,8 +1695,10 @@ seekBar.addEventListener('input', () => {
   isSeeking = true;
   const duration = seekDuration();
   if (duration > 0) {
-    const target = (Number(seekBar.value) / 1000) * duration;
+    const ratio = Number(seekBar.value) / 1000;
+    const target = ratio * duration;
     currentTimeEl.textContent = formatTime(target);
+    miniProgressFill.style.width = `${(Math.min(Math.max(ratio, 0), 1) * 100).toFixed(2)}%`;
   }
 });
 
@@ -1680,6 +1727,94 @@ window.addEventListener('online', () => {
 });
 window.addEventListener('offline', () => {
   setOffline(true);
+});
+
+function setMobileView(view) {
+  if (view !== 'search' && view !== 'queue') return;
+  document.body.dataset.mobileView = view;
+  for (const btn of mobileNavButtons) {
+    btn.setAttribute(
+      'aria-pressed',
+      btn.dataset.mobileView === view ? 'true' : 'false',
+    );
+  }
+}
+
+function isMobileLayout() {
+  try {
+    return window.matchMedia?.('(max-width: 820px)')?.matches ?? false;
+  } catch {
+    return false;
+  }
+}
+
+function openPlayerSheet() {
+  document.body.classList.add('player-open');
+  playerBackdrop.hidden = false;
+  try {
+    btnClosePlayer.focus();
+  } catch {
+    // ignore focus failures
+  }
+}
+
+function closePlayerSheet({ restoreFocus = true } = {}) {
+  document.body.classList.remove('player-open');
+  playerBackdrop.hidden = true;
+  if (restoreFocus) {
+    try {
+      miniOpen.focus();
+    } catch {
+      // ignore focus failures
+    }
+  }
+}
+
+for (const btn of mobileNavButtons) {
+  btn.addEventListener('click', () => {
+    setMobileView(btn.dataset.mobileView);
+  });
+}
+btnClosePlayer.addEventListener('click', () => closePlayerSheet());
+playerBackdrop.addEventListener('click', () => closePlayerSheet());
+miniOpen.addEventListener('click', openPlayerSheet);
+miniProgressTrack.addEventListener('click', openPlayerSheet);
+miniToggle.addEventListener('click', () => {
+  showHint('');
+  void player.toggle();
+});
+
+document.addEventListener('keydown', (event) => {
+  if (!document.body.classList.contains('player-open')) return;
+  if (event.key === 'Escape') {
+    closePlayerSheet();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusable = Array.from(
+    document.querySelectorAll(
+      '.player button:not(:disabled), .player input:not(:disabled), .player [tabindex="0"]',
+    ),
+  );
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (
+    !isMobileLayout() &&
+    document.body.classList.contains('player-open')
+  ) {
+    closePlayerSheet({ restoreFocus: false });
+  }
 });
 
 function registerServiceWorker() {

@@ -15,7 +15,7 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
     <link rel="stylesheet" href="/style.css" />
   </head>
-  <body>
+  <body data-mobile-view="search">
     <div id="connectionBanner" class="banner" role="alert" hidden>
       <div class="banner-inner">
         <div class="banner-copy">
@@ -48,6 +48,7 @@
 
     <main class="layout">
       <section class="card player">
+        <button id="btnClosePlayer" type="button" class="btn small ghost sheet-close" aria-label="Close player">Close</button>
         <div class="now-playing">
           <div class="art-wrap">
             <img id="currentThumb" alt="" width="96" height="96" decoding="async" hidden />
@@ -127,6 +128,30 @@
         <ol id="queueList" class="queue-list"></ol>
       </section>
     </main>
+
+    <div id="playerBackdrop" class="player-backdrop" hidden></div>
+    <div id="mobileDock" class="mobile-dock" aria-label="Playback and navigation">
+      <div class="mini-player">
+        <button id="miniOpen" type="button" class="mini-open" aria-label="Open now playing">
+          <span class="mini-art-wrap">
+            <img id="miniThumb" alt="" width="44" height="44" decoding="async" hidden />
+            <span id="miniArtPlaceholder" class="mini-art-placeholder" aria-hidden="true">♪</span>
+          </span>
+          <span class="mini-meta">
+            <span id="miniTitle" class="mini-title">Nothing playing</span>
+            <span id="miniArtists" class="mini-artists">Search to add music</span>
+          </span>
+        </button>
+        <button id="miniToggle" type="button" class="mini-toggle" aria-label="Play" disabled>▶</button>
+      </div>
+      <button id="miniProgressTrack" type="button" class="mini-progress" aria-label="Open player and seek">
+        <span id="miniProgressFill" class="mini-progress-fill"></span>
+      </button>
+      <nav class="mobile-nav" aria-label="App views">
+        <button type="button" class="mobile-nav-btn" data-mobile-view="search" aria-pressed="true">Search</button>
+        <button type="button" class="mobile-nav-btn" data-mobile-view="queue" aria-pressed="false">Queue <span id="mobileQueueCount" class="mobile-count">0</span></button>
+      </nav>
+    </div>
 
     <script type="module" src="/app.js"></script>
   </body>
