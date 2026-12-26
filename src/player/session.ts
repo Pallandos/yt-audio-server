@@ -54,6 +54,16 @@ function normalizeTrack(track: Track): Track {
   };
 }
 
+function validatedQueue(tracks: Track[]): Track[] {
+  const clean = tracks.map((track) => normalizeTrack(track));
+  for (const track of clean) {
+    if (!isValidVideoId(track.videoId)) {
+      throw new RangeError('Invalid videoId');
+    }
+  }
+  return clean;
+}
+
 function parseStoredTracks(values: unknown[]): Track[] {
   const tracks: Track[] = [];
   for (const value of values) {
@@ -477,12 +487,7 @@ export class SessionStore extends EventEmitter {
     if (!Array.isArray(tracks) || tracks.length === 0) {
       return this.getState();
     }
-    const clean = tracks.map((track) => normalizeTrack(track));
-    for (const track of clean) {
-      if (!isValidVideoId(track.videoId)) {
-        throw new RangeError('Invalid videoId');
-      }
-    }
+    const clean = validatedQueue(tracks);
 
     const wasEmpty = this.#state.queue.length === 0;
     const firstIndex = this.#state.queue.length;
@@ -619,12 +624,7 @@ export class SessionStore extends EventEmitter {
    * without emitting another change event.
    */
   syncSnapshot(snapshot: PlayerSnapshot): PlayerState {
-    const queue = snapshot.queue.map((track) => normalizeTrack(track));
-    for (const track of queue) {
-      if (!isValidVideoId(track.videoId)) {
-        throw new RangeError('Invalid videoId');
-      }
-    }
+    const queue = validatedQueue(snapshot.queue);
     const currentIndex =
       queue.length === 0
         ? -1
@@ -637,7 +637,7 @@ export class SessionStore extends EventEmitter {
             ),
             queue.length - 1,
           );
-    const isPlaying = queue.length === 0 ? false : snapshot.isPlaying === true;
+    const isPlaying = queue.length === 0 ? false : Boolean(snapshot.isPlaying);
     const currentTime =
       currentIndex >= 0
         ? clampCurrentTime(snapshot.currentTime, queue[currentIndex])

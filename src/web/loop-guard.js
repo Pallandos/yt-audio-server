@@ -95,7 +95,16 @@ export function createLoopAdvanceGuard(options = {}) {
       const clockDue =
         expectedWrapAtMs !== null &&
         nowMs >= expectedWrapAtMs - wrapToleranceMs;
-      if (nearStart && previous > restartSeconds && (nearEnd || clockDue)) {
+      const wrappedBack = current + 0.05 < previous;
+      const classicWrap =
+        nearStart && previous > restartSeconds && (nearEnd || clockDue);
+      // If background throttling delivers the first post-wrap timeupdate
+      // several seconds into the looped track, the start window has passed;
+      // the wall clock being due plus a backwards time jump still identifies
+      // the wrap so the track advances instead of looping again.
+      const delayedClockWrap =
+        clockDue && previous > restartSeconds && wrappedBack;
+      if (classicWrap || delayedClockWrap) {
         active = false;
         expectedWrapAtMs = null;
         return true;

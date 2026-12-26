@@ -92,6 +92,7 @@ remember that `navigator.serviceWorker` is not available over plain LAN HTTP.
   from the server and streaming still uses `/api/stream/:videoId`, but queue
   edits and track advances update locally first. The server snapshot is
   persisted best-effort through the idempotent `POST /api/state/sync` endpoint
+  (on transitions, about every 5 seconds while playing, and on hide/pagehide)
   and used for a cold start (restored paused at the saved queue and position).
 - **Next-track preload.** A second `<audio>` element prepares the next queued
   track (metadata/stream resolution early, then buffer arming shortly before

@@ -1,5 +1,5 @@
 import { createMediaSessionController } from './media-session.js';
-import { normalizeTrack } from './player-core.js';
+import { currentTrackOf } from './player-core.js';
 import { createPlayer } from './player.js';
 
 const params = new URLSearchParams(window.location.search);
@@ -84,6 +84,7 @@ let persistTimer = null;
 let persistInFlight = false;
 let persistRetryTimer = null;
 let persistRetryDelay = 1000;
+let persistKeepaliveRequested = false;
 
 const SEARCH_TYPES = ['song', 'album', 'playlist', 'artist'];
 let searchType = 'song';
@@ -108,6 +109,8 @@ let sseConnected = false;
 let sseRetryTimer = null;
 let sseRetryDelay = 1000;
 let lastSseEventAt = 0;
+let pollTimer = null;
+let healthTimer = null;
 
 class ApiError extends Error {
   constructor(message, options = {}) {
@@ -266,18 +269,6 @@ function sizedThumbnail(url, displayPx) {
   return url;
 }
 
-function stateTrack(state) {
-  if (
-    !state ||
-    !Array.isArray(state.queue) ||
-    state.currentIndex < 0 ||
-    state.currentIndex >= state.queue.length
-  ) {
-    return null;
-  }
-  return state.queue[state.currentIndex] || null;
-}
-
 function trackMetaText(track) {
   const artists = (track.artists || []).join(', ');
   const album = track.album ? ` · ${track.album}` : '';
@@ -290,7 +281,7 @@ function setPlayerStatus(text, state) {
 }
 
 function updateSeekUi(state = appState, info = {}) {
-  const track = stateTrack(state);
+  const track = currentTrackOf(state);
   if (!track) {
     seekBar.value = '0';
     seekBar.disabled = true;
@@ -299,13 +290,14 @@ function updateSeekUi(state = appState, info = {}) {
     miniProgressFill.style.width = '0%';
     return;
   }
+  const engineDuration = player?.getDuration?.() ?? 0;
   const duration =
-    Number.isFinite(audio.duration) && audio.duration > 0
-      ? audio.duration
-      : Number.isFinite(info.duration) && info.duration > 0
-        ? info.duration
-        : track.duration > 0
-          ? track.duration
+    Number.isFinite(info.duration) && info.duration > 0
+      ? info.duration
+      : track.duration > 0
+        ? track.duration
+        : Number.isFinite(engineDuration) && engineDuration > 0
+          ? engineDuration
           : 0;
   const current =
     Number.isFinite(state.currentTime)
@@ -324,7 +316,7 @@ function updateSeekUi(state = appState, info = {}) {
 }
 
 function renderNowPlaying(state) {
-  const track = stateTrack(state);
+  const track = currentTrackOf(state);
   if (!track) {
     currentTitle.textContent = 'Nothing playing';
     currentArtists.textContent = 'Add a track from search to begin.';
@@ -587,7 +579,14 @@ function schedulePersist(snapshot, revision) {
 }
 
 async function sendPersist(keepalive = false) {
-  if (persistInFlight || !pendingPersist || authRequired) return;
+  if (persistInFlight) {
+    if (keepalive) persistKeepaliveRequested = true;
+    return;
+  }
+  if (!pendingPersist || authRequired) {
+    persistKeepaliveRequested = false;
+    return;
+  }
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -596,35 +595,15 @@ async function sendPersist(keepalive = false) {
   pendingPersist = null;
   persistInFlight = true;
   const body = JSON.stringify(request.snapshot);
-  const canKeepAlive = keepalive && body.length < 60000;
+  const useKeepalive =
+    (keepalive || persistKeepaliveRequested) && body.length < 60000;
+  persistKeepaliveRequested = false;
   try {
-    const response = await fetch(withToken('/api/state/sync'), {
+    const data = await api('/api/state/sync', {
       method: 'POST',
-      ...(canKeepAlive ? { keepalive: true } : {}),
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders(),
-      },
+      ...(useKeepalive ? { keepalive: true } : {}),
       body,
     });
-    if (response.status === 401) {
-      if (!pendingPersist || request.revision >= pendingPersist.revision) {
-        pendingPersist = request;
-      }
-      setAuthRequired(true);
-      return;
-    }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const text = await response.text();
-    let data = null;
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = null;
-      }
-    }
-    setOffline(false);
     player.acknowledgePersist(request.revision, data);
     persistRetryDelay = 1000;
     if (pendingPersist) {
@@ -634,29 +613,33 @@ async function sendPersist(keepalive = false) {
     if (!pendingPersist || request.revision >= pendingPersist.revision) {
       pendingPersist = request;
     }
-    if (!(error && error.message === 'auth')) {
-      if (error instanceof TypeError) setOffline(true);
-      if (!persistRetryTimer && !authRequired) {
-        const delay = persistRetryDelay;
-        persistRetryDelay = Math.min(persistRetryDelay * 2, 15000);
-        persistRetryTimer = setTimeout(() => {
-          persistRetryTimer = null;
-          if (pendingPersist) void sendPersist(false);
-        }, delay);
-      }
+    if (error?.code === 'UNAUTHORIZED' || authRequired) return;
+    if (error?.code !== 'ABORTED' && !persistRetryTimer) {
+      const delay = persistRetryDelay;
+      persistRetryDelay = Math.min(persistRetryDelay * 2, 15000);
+      persistRetryTimer = setTimeout(() => {
+        persistRetryTimer = null;
+        if (pendingPersist) void sendPersist(false);
+      }, delay);
     }
   } finally {
     persistInFlight = false;
     if (pendingPersist && !persistRetryTimer && !persistTimer && !authRequired) {
-      persistTimer = setTimeout(() => {
-        persistTimer = null;
-        void sendPersist(false);
-      }, 0);
+      if (persistKeepaliveRequested) {
+        persistKeepaliveRequested = false;
+        void sendPersist(true);
+      } else {
+        persistTimer = setTimeout(() => {
+          persistTimer = null;
+          void sendPersist(false);
+        }, 0);
+      }
     }
   }
 }
 
 function flushPersist(keepalive = false) {
+  player?.persistSnapshot?.();
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -665,6 +648,7 @@ function flushPersist(keepalive = false) {
     clearTimeout(persistRetryTimer);
     persistRetryTimer = null;
   }
+  if (keepalive) persistKeepaliveRequested = true;
   void sendPersist(keepalive);
 }
 
@@ -722,11 +706,7 @@ setPlayerStatus('Idle', 'idle');
 
 function applyServerStateSnapshot(state) {
   if (!state) return false;
-  const result = player.applyServerSnapshot(state);
-  if (!result.adopted && result.reason === 'unchanged') {
-    // Server has no newer information; keep the current UI.
-  }
-  return result.adopted;
+  return player.applyServerSnapshot(state).adopted;
 }
 
 async function refreshState() {
@@ -1594,7 +1574,7 @@ function connectEvents() {
 }
 
 function initPolling() {
-  setInterval(() => {
+  pollTimer = setInterval(() => {
     if (document.hidden) return;
     if (!window.EventSource) {
       void refreshState();
@@ -1684,10 +1664,11 @@ tokenForm.addEventListener('submit', (event) => {
 });
 
 function seekDuration() {
-  if (Number.isFinite(audio.duration) && audio.duration > 0) {
-    return audio.duration;
+  const engineDuration = player?.getDuration?.() ?? 0;
+  if (Number.isFinite(engineDuration) && engineDuration > 0) {
+    return engineDuration;
   }
-  const track = stateTrack(appState);
+  const track = currentTrackOf(appState);
   return track && track.duration > 0 ? track.duration : 0;
 }
 
@@ -1720,10 +1701,7 @@ seekBar.addEventListener('blur', () => {
 });
 
 window.addEventListener('online', () => {
-  void refreshHealth();
-  void refreshState();
-  ensureEvents();
-  flushPersist(false);
+  reconcileAfterForeground();
 });
 window.addEventListener('offline', () => {
   setOffline(true);
@@ -1792,10 +1770,19 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key !== 'Tab') return;
   const focusable = Array.from(
-    document.querySelectorAll(
-      '.player button:not(:disabled), .player input:not(:disabled), .player [tabindex="0"]',
-    ),
-  );
+    document.querySelectorAll('.player button, .player input, .player [tabindex="0"]'),
+  ).filter((element) => {
+    if (element.disabled || element.hidden || element.hasAttribute('hidden')) {
+      return false;
+    }
+    if (element.getAttribute('aria-hidden') === 'true') return false;
+    try {
+      const style = window.getComputedStyle(element);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    } catch {
+      return true;
+    }
+  });
   if (focusable.length === 0) return;
   const first = focusable[0];
   const last = focusable[focusable.length - 1];
@@ -1859,8 +1846,36 @@ async function init() {
   initPolling();
 }
 
+export function disposeApp() {
+  stopEvents();
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+  }
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (healthTimer !== null) {
+    clearInterval(healthTimer);
+    healthTimer = null;
+  }
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (persistRetryTimer) {
+    clearTimeout(persistRetryTimer);
+    persistRetryTimer = null;
+  }
+  pendingPersist = null;
+  persistInFlight = false;
+  persistKeepaliveRequested = false;
+  player?.dispose?.();
+}
+
 void init();
-setInterval(() => {
+healthTimer = setInterval(() => {
   if (document.hidden) return;
   void refreshHealth();
 }, 15_000);

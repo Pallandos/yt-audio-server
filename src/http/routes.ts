@@ -163,7 +163,7 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
       ctx.session.syncSnapshot({
         queue: body.queue,
         currentIndex: body.currentIndex,
-        ...(body.isPlaying !== undefined ? { isPlaying: body.isPlaying } : {}),
+        isPlaying: body.isPlaying,
         ...(body.currentTime !== undefined ? { currentTime: body.currentTime } : {}),
       });
     } catch (error) {
@@ -273,6 +273,7 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
         'Content-Length': String(bytes.byteLength),
         'Cache-Control': 'private, max-age=3600',
         'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
       },
     });
   });

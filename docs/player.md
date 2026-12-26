@@ -31,7 +31,7 @@ interface PlayerState {
 interface PlayerSnapshot {
   queue: Track[];
   currentIndex: number;
-  isPlaying?: boolean;
+  isPlaying: boolean;
   currentTime?: number;
 }
 ```
@@ -61,26 +61,33 @@ and on a cold client start. The SQLite schema is version 2 (adds a
 - The queue is filtered to entries that have a valid 11-character `videoId`, a
   string `title`, an array `artists`, and a numeric `duration`.
 - `currentIndex` is clamped into the valid range (`-1` for an empty queue) and
-  `currentTime` is clamped to the selected track duration.
+  `currentTime` is clamped to the selected track duration when that duration is
+  known (`> 0`), otherwise only to non-negative seconds.
 - `isPlaying` is always set to `false` on load.
 - Every mutation persists queue rows and the state row (including
   `playback_time`) in one SQLite transaction; persistence errors are logged, not
   thrown.
 - `updatedAt` is refreshed on every change (load also sets it to now).
-- Attached client prefetch (`src/player/prefetch.ts`) listens to `change` and
-  prepares only the next track while `isPlaying` is true; queue/playback
-  changes cancel the pending preparation.
+- Attached server next-track prefetch (`src/player/prefetch.ts`) listens to
+  `change` and warms metadata/stream URL resolution for only the next track
+  while `isPlaying` is true (never fetching audio bytes); queue/playback
+  changes cancel the pending preparation. The browser separately preloads the
+  actual audio element.
 
 ### Operations
 
 - `syncSnapshot(snapshot)` replaces the whole snapshot idempotently. Queue
   tracks are sanitized/validated (`RangeError` for invalid videoId, returned as
-  `400 BAD_STATE`); the index is clamped (`-1` for an empty queue), `isPlaying`
-  is forced `false` for an empty queue, and `currentTime` is clamped to the
-  selected track duration. Repeating an identical snapshot returns the current
-  state without persisting or emitting a change event.
+  `400 BAD_STATE`) and capped at 1000 tracks by the HTTP schema; the index is
+  clamped (`-1` for an empty queue), `isPlaying` is forced `false` for an empty
+  queue, and `currentTime` is clamped to the selected track duration when known
+  (`> 0`) or to non-negative seconds otherwise. Repeating an identical
+  snapshot returns the current state without persisting or emitting a change
+  event.
 - The mutation helpers below remain for the REST API and non-PWA clients; each
-  resets `currentTime` to 0 when the selected track changes or playback stops.
+  resets `currentTime` to 0 when the selected track changes or playback stops
+  via remove/next/clear, while `setPlaying(false)` preserves the current
+  position.
 - `addTrack(track, { playNext? })` sanitizes the track: videoId, title, artists
   (defaults to `['Unknown artist']`), album (defaults to `null`), duration
   (rounded, min 0), thumbnail (defaults to `null`). With `playNext: true` and a

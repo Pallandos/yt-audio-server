@@ -7,16 +7,21 @@
  */
 const CACHE_PREFIX = 'yt-audio-shell-';
 const CACHE_VERSION = '__SW_VERSION__';
+const APP_HASH = '__APP_HASH__';
+const STYLE_HASH = '__STYLE_HASH__';
 const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 const SHELL_URL = '/';
+const VERSIONED_APP_URL = `/app.js?v=${APP_HASH}`;
+const VERSIONED_STYLE_URL = `/style.css?v=${STYLE_HASH}`;
+const VERSIONED_URLS = new Set([VERSIONED_APP_URL, VERSIONED_STYLE_URL]);
 const PRECACHE_PATHS = [
   '/',
-  '/app.js',
+  VERSIONED_APP_URL,
   '/player-core.js',
   '/player.js',
   '/loop-guard.js',
   '/media-session.js',
-  '/style.css',
+  VERSIONED_STYLE_URL,
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
@@ -78,8 +83,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.searchParams.has('v')) {
-    // Content-hashed versioned assets are immutable for this worker version.
+  const versionedKey = `${url.pathname}${url.search}`;
+  if (VERSIONED_URLS.has(versionedKey)) {
+    // Only the content-hashed app/style URLs emitted by index.html are
+    // immutable; arbitrary query strings stay network-first.
     event.respondWith(cacheFirst(request));
     return;
   }

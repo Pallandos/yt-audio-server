@@ -131,8 +131,9 @@ perf/                       opt-in benchmark workloads, baseline snapshots and
 
 The runtime dependencies are `hono` and `@hono/node-server` for HTTP,
 `youtubei.js` for YouTube Music, `bgutils-js` and `happy-dom` for BotGuard
-PoToken generation, and `zod` (present as a dependency, not currently imported
-by the source). Development tooling is `tsx`, `typescript` and `@types/node`.
+PoToken generation, and `zod` (used for request/stored-state validation in
+`src/validation.ts`, `src/http/routes.ts` and `src/player/session.ts`).
+Development tooling is `tsx`, `typescript` and `@types/node`.
 
 ## Process lifecycle
 
@@ -140,7 +141,7 @@ by the source). Development tooling is `tsx`, `typescript` and `@types/node`.
 
 1. Load `.env` if present (`process.loadEnvFile`, errors ignored).
 2. Parse configuration (`loadConfig`) and create `DATA_DIR/cache`.
-3. Construct `SessionStore` (loads `DATA_DIR/state.json`), `YouTubeService`,
+3. Construct `SessionStore` (loads `DATA_DIR/state.sqlite`), `YouTubeService`,
    and `StreamService`, and assemble `AppContext`. The ffmpeg check is lazy and
    cached on first `/api/health` request.
 4. Log a redacted configuration summary (`describeConfig`), and warn if the

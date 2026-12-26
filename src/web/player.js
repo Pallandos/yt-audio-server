@@ -24,6 +24,7 @@ import { setAudioSessionType } from './media-session.js';
 
 const PRELOAD_ARM_SECONDS = 15;
 const LOAD_WATCH_MS = 4000;
+const POSITION_PERSIST_INTERVAL_MS = 5000;
 
 /**
  * Client-owned playback engine.
@@ -55,9 +56,12 @@ export function createPlayer(options) {
   const maxRetries = options.maxRetries ?? 2;
   const loadWatchMs = options.loadWatchMs ?? LOAD_WATCH_MS;
   const armPreloadSeconds = options.armPreloadSeconds ?? PRELOAD_ARM_SECONDS;
+  const positionPersistIntervalMs =
+    options.positionPersistIntervalMs ?? POSITION_PERSIST_INTERVAL_MS;
+  const clock = options.now ?? (() => Date.now());
   const guard = createLoopAdvanceGuard({
     ...(options.guardOptions ?? {}),
-    ...(options.now ? { now: options.now } : {}),
+    now: clock,
   });
 
   let active = activeAudio;
@@ -79,6 +83,7 @@ export function createPlayer(options) {
   let loadingWatch = null;
   let manualSeekTimer = null;
   let lastTimeNotifyAt = 0;
+  let lastPositionPersistAt = 0;
   let lastMetadataVideoId = null;
   let disposed = false;
   const quietPaused = new Set();
@@ -133,6 +138,7 @@ export function createPlayer(options) {
   }
 
   function queuePersist() {
+    if (disposed) return;
     dirty = true;
     localRevision += 1;
     onPersist(snapshotForServer(state), localRevision);
@@ -239,6 +245,38 @@ export function createPlayer(options) {
     }
     const timer = setTimeout(() => quietPaused.delete(el), 1000);
     timer?.unref?.();
+  }
+
+  function pauseSideEffects({ quiet = true } = {}) {
+    if (quiet) quietPause(active);
+    guard.stop();
+    clearStandby();
+    mediaSession?.setPlaybackState?.('paused');
+  }
+
+  function pauseStateAt(current, duration) {
+    state = setPlaying(state, false);
+    state = setCurrentTime(state, current, duration);
+  }
+
+  function swapToPreloaded(nextTrack) {
+    quietPause(active);
+    const oldActive = active;
+    active = standby;
+    standby = oldActive;
+    loadedVideoId = nextTrack.videoId;
+    loadedRetry = 0;
+    pendingSeekTime = state.currentTime > 0 ? state.currentTime : null;
+    preloadState = { videoId: null, url: null, armed: false };
+    failureVideoId = null;
+    failureCount = 0;
+    try {
+      active.preload = 'auto';
+      active.currentTime = state.currentTime || 0;
+    } catch {
+      // ignore
+    }
+    guard.reset(state.currentTime || 0);
   }
 
   function clearActiveSource() {
@@ -391,15 +429,11 @@ export function createPlayer(options) {
         return false;
       }
       if (!state.isPlaying) return false;
-      state = setPlaying(state, false);
-      state = setCurrentTime(
-        state,
+      pauseStateAt(
         Number.isFinite(active.currentTime) ? active.currentTime : state.currentTime,
         currentDuration(),
       );
-      clearStandby();
-      guard.stop();
-      mediaSession?.setPlaybackState?.('paused');
+      pauseSideEffects({ quiet: false });
       const blocked = error?.name === 'NotAllowedError';
       setStatus(blocked ? 'paused' : 'error', blocked ? 'Paused' : 'Playback error', {
         canRetry: !blocked,
@@ -453,10 +487,7 @@ export function createPlayer(options) {
         applyActivePosition(state.currentTime);
       }
       if (!state.isPlaying) {
-        quietPause(active);
-        guard.stop();
-        clearStandby();
-        mediaSession?.setPlaybackState?.('paused');
+        pauseSideEffects();
         setStatus('paused', 'Paused');
       } else {
         setStatus('loading', active.readyState >= 3 ? 'Playing' : 'Connecting…');
@@ -477,23 +508,7 @@ export function createPlayer(options) {
       preloadState.videoId === track.videoId &&
       hasSource(standby);
     if (canSwap) {
-      quietPause(active);
-      const oldActive = active;
-      active = standby;
-      standby = oldActive;
-      loadedVideoId = track.videoId;
-      loadedRetry = 0;
-      pendingSeekTime = state.currentTime > 0 ? state.currentTime : null;
-      preloadState = { videoId: null, url: null, armed: false };
-      failureVideoId = null;
-      failureCount = 0;
-      try {
-        active.preload = 'auto';
-        active.currentTime = state.currentTime || 0;
-      } catch {
-        // ignore
-      }
-      guard.reset(state.currentTime || 0);
+      swapToPreloaded(track);
     } else {
       quietPause(active);
       setActiveSource(track, {
@@ -509,10 +524,8 @@ export function createPlayer(options) {
       prepareNext();
       return playback;
     }
-    guard.stop();
+    pauseSideEffects({ quiet: false });
     clearLoadingWatch();
-    clearStandby();
-    mediaSession?.setPlaybackState?.('paused');
     setStatus('paused', 'Paused');
     emitStateChange(reason, { persist });
     syncMediaSessionPosition();
@@ -529,6 +542,7 @@ export function createPlayer(options) {
     }
     setStatus('loading', active.readyState >= 3 ? 'Playing' : 'Connecting…');
     setHint('');
+    lastPositionPersistAt = clock();
     emitStateChange('play', { persist: true });
     prepareNext();
     return startPlayback();
@@ -541,12 +555,8 @@ export function createPlayer(options) {
     const currentTime = Number.isFinite(active.currentTime)
       ? active.currentTime
       : state.currentTime;
-    state = setPlaying(state, false);
-    state = setCurrentTime(state, currentTime, currentDuration());
-    quietPause(active);
-    guard.stop();
-    clearStandby();
-    mediaSession?.setPlaybackState?.('paused');
+    pauseStateAt(currentTime, currentDuration());
+    pauseSideEffects();
     syncMediaSessionPosition();
     setStatus('paused', 'Paused');
     setHint('');
@@ -772,12 +782,8 @@ export function createPlayer(options) {
       return;
     }
     playAttempt += 1;
-    state = setPlaying(state, false);
-    state = setCurrentTime(state, position, currentDuration());
-    quietPause(active);
-    guard.stop();
-    clearStandby();
-    mediaSession?.setPlaybackState?.('paused');
+    pauseStateAt(position, currentDuration());
+    pauseSideEffects();
     setStatus('error', 'Playback error', { canRetry: true });
     setHint(
       'Audio playback failed. Use Retry audio or check server logs/health.',
@@ -810,20 +816,7 @@ export function createPlayer(options) {
           preloadState.url === preparedUrl &&
           hasSource(standby);
         if (canSwap) {
-          const oldActive = active;
-          active = standby;
-          standby = oldActive;
-          loadedVideoId = nextTrack.videoId;
-          loadedRetry = 0;
-          pendingSeekTime = null;
-          preloadState = { videoId: null, url: null, armed: false };
-          try {
-            active.preload = 'auto';
-            active.currentTime = 0;
-          } catch {
-            // ignore
-          }
-          guard.reset(0);
+          swapToPreloaded(nextTrack);
           setStatus('loading', 'Playing next…');
           emitStateChange('track-end', { persist: true });
           // Start the already-prepared element inside this same event so the
@@ -849,8 +842,7 @@ export function createPlayer(options) {
       } catch {
         // ignore
       }
-      clearStandby();
-      mediaSession?.setPlaybackState?.('paused');
+      pauseSideEffects({ quiet: false });
       setStatus('paused', 'Paused');
       emitStateChange('queue-end', { persist: true });
       syncMediaSessionPosition(0, currentDuration());
@@ -870,7 +862,15 @@ export function createPlayer(options) {
     }
     state = setCurrentTime(state, current, duration);
     maybeArmPreload(current, duration);
-    const now = Date.now();
+    const now = clock();
+    if (
+      state.isPlaying &&
+      positionPersistIntervalMs > 0 &&
+      now - lastPositionPersistAt >= positionPersistIntervalMs
+    ) {
+      lastPositionPersistAt = now;
+      queuePersist();
+    }
     if (now - lastTimeNotifyAt >= 200) {
       lastTimeNotifyAt = now;
       syncMediaSessionPosition(current, duration);
@@ -917,6 +917,7 @@ export function createPlayer(options) {
     syncMediaSessionMetadata();
     syncMediaSessionPosition(currentTime, duration);
     guard.start(currentTime, duration);
+    lastPositionPersistAt = clock();
     setStatus('playing', 'Playing');
     prepareNext();
     updateTimeCallback(duration);
@@ -941,11 +942,8 @@ export function createPlayer(options) {
     // auto-resume; show a clear paused state and let the user resume.
     const duration = currentDuration(el);
     const current = Number.isFinite(el.currentTime) ? el.currentTime : state.currentTime;
-    state = setPlaying(state, false);
-    state = setCurrentTime(state, current, duration);
-    guard.stop();
-    clearStandby();
-    mediaSession?.setPlaybackState?.('paused');
+    pauseStateAt(current, duration);
+    pauseSideEffects({ quiet: false });
     setStatus('paused', 'Paused');
     emitStateChange('interrupted', { persist: true });
     syncMediaSessionPosition(current, duration);
@@ -1009,11 +1007,24 @@ export function createPlayer(options) {
    * while local edits are unacknowledged. Cold snapshots always load paused.
    */
   function applyServerSnapshot(serverState) {
-    const result = reconcileServerState(state, serverState, { dirty });
+    const result = reconcileServerState(state, serverState, {
+      dirty,
+      lastServerUpdatedAt,
+    });
     if (!result.adopted) {
+      if (result.reason === 'unchanged' && typeof serverState?.updatedAt === 'string') {
+        const nextTime = Date.parse(serverState.updatedAt);
+        const lastTime = Date.parse(lastServerUpdatedAt ?? '');
+        if (Number.isFinite(nextTime) && (!Number.isFinite(lastTime) || nextTime >= lastTime)) {
+          lastServerUpdatedAt = serverState.updatedAt;
+        }
+      }
       return { adopted: false, reason: result.reason };
     }
     state = result.state;
+    if (typeof serverState?.updatedAt === 'string') {
+      lastServerUpdatedAt = serverState.updatedAt;
+    }
     dirty = false;
     failureVideoId = null;
     failureCount = 0;
@@ -1030,8 +1041,7 @@ export function createPlayer(options) {
       updateTimeCallback(0);
       return { adopted: true, reason: 'adopted' };
     }
-    if (!active.paused) quietPause(active);
-    guard.stop();
+    pauseSideEffects({ quiet: !active.paused });
     setStatus('paused', 'Paused');
     if (
       loadedVideoId === track.videoId &&
@@ -1039,16 +1049,11 @@ export function createPlayer(options) {
       Math.abs((Number(active.currentTime) || 0) - state.currentTime) <= 0.75
     ) {
       // Same already-loaded track; no source change needed.
-    } else if (
-      loadedVideoId === track.videoId &&
-      hasSource(active)
-    ) {
+    } else if (loadedVideoId === track.videoId && hasSource(active)) {
       applyActivePosition(state.currentTime);
     } else {
       setActiveSource(track, { position: state.currentTime, retry: 0 });
     }
-    clearStandby();
-    mediaSession?.setPlaybackState?.('paused');
     emitStateChange('server-snapshot', { persist: false });
     syncMediaSessionPosition();
     updateTimeCallback();
@@ -1073,11 +1078,8 @@ export function createPlayer(options) {
       return;
     }
     if (active.paused && state.isPlaying) {
-      state = setPlaying(state, false);
-      state = setCurrentTime(state, current, duration);
-      guard.stop();
-      clearStandby();
-      mediaSession?.setPlaybackState?.('paused');
+      pauseStateAt(current, duration);
+      pauseSideEffects({ quiet: false });
       setStatus('paused', 'Paused');
       emitStateChange('foreground-reconcile', { persist: true });
       updateTimeCallback(duration);
@@ -1096,6 +1098,12 @@ export function createPlayer(options) {
       state = setCurrentTime(state, current, duration);
       updateTimeCallback(duration);
     }
+  }
+
+  function persistSnapshot() {
+    if (disposed) return;
+    if (state.queue.length === 0 && state.currentIndex < 0) return;
+    queuePersist();
   }
 
   function acknowledgePersist(revision, serverState) {
@@ -1128,6 +1136,7 @@ export function createPlayer(options) {
     getSyncStatus,
     applyServerSnapshot,
     reconcileFromAudio,
+    persistSnapshot,
     acknowledgePersist,
     play,
     pause,
@@ -1143,7 +1152,5 @@ export function createPlayer(options) {
     seek,
     retry,
     dispose,
-    // Test hooks for pure boundary logic that need a real audio mock.
-    _handleNaturalEndForTest: handleNaturalEnd,
   };
 }

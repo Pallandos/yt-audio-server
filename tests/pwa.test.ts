@@ -89,7 +89,26 @@ test('manifest, service worker, icons and web modules are served with PWA metada
       Buffer.from(await swResponse.arrayBuffer()),
     ).toString('utf8');
     assert.ok(!swBody.includes('__SW_VERSION__'));
+    assert.ok(!swBody.includes('__APP_HASH__'));
+    assert.ok(!swBody.includes('__STYLE_HASH__'));
     assert.match(swBody, /const CACHE_VERSION = '[A-Za-z0-9_-]+'/);
+    const indexHtml = await (await app.request('/')).text();
+    const appVersion = /src="\/app\.js\?v=([^"]+)"/.exec(indexHtml)?.[1];
+    const styleVersion = /href="\/style\.css\?v=([^"]+)"/.exec(indexHtml)?.[1];
+    assert.ok(appVersion, 'index should reference versioned app.js');
+    assert.ok(styleVersion, 'index should reference versioned style.css');
+    assert.ok(
+      swBody.includes(`const APP_HASH = '${appVersion}'`),
+      'worker should embed the app.js content hash',
+    );
+    assert.ok(
+      swBody.includes(`const STYLE_HASH = '${styleVersion}'`),
+      'worker should embed the style.css content hash',
+    );
+    assert.ok(swBody.includes('const VERSIONED_APP_URL = `/app.js?v=${APP_HASH}`;'));
+    assert.ok(
+      swBody.includes('const VERSIONED_STYLE_URL = `/style.css?v=${STYLE_HASH}`;'),
+    );
     assert.match(swBody, /url\.pathname\.startsWith\('\/api\/'\)/);
     assert.ok(swBody.includes('request.headers.has(\'range\')'));
     assert.ok(swBody.includes('SKIP_WAITING'));
@@ -201,11 +220,37 @@ test('state sync endpoint is idempotent and persists client-owned snapshots', as
     const bad = await app.request('/api/state/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ queue: [{ videoId: 'bad', title: 'x' }] }),
+      body: JSON.stringify({
+        queue: [{ videoId: 'bad', title: 'x' }],
+        currentIndex: 0,
+        isPlaying: false,
+      }),
     });
     assert.equal(bad.status, 400);
     const badBody = (await bad.json()) as { error: { code: string } };
     assert.equal(badBody.error.code, 'BAD_STATE');
+
+    const missingPlaying = await app.request('/api/state/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ queue: [], currentIndex: -1 }),
+    });
+    assert.equal(missingPlaying.status, 400);
+    assert.equal(
+      ((await missingPlaying.json()) as { error: { code: string } }).error.code,
+      'BAD_STATE',
+    );
+
+    const badJson = await app.request('/api/state/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{not-json',
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal(
+      ((await badJson.json()) as { error: { code: string } }).error.code,
+      'BAD_JSON',
+    );
 
     session.close();
     const reopened = new SessionStore(config.stateFile);
@@ -232,22 +277,87 @@ test('artwork proxy validates hosts and serves bounded images', async () => {
     true,
   );
   assert.equal(isAllowedArtworkUrl('https://i.ytimg.com/vi/abc/hq.jpg'), true);
+  assert.equal(isAllowedArtworkUrl('http://i.ytimg.com/vi/abc/hq.jpg'), false);
   assert.equal(isAllowedArtworkUrl('https://example.com/image.png'), false);
   assert.equal(isAllowedArtworkUrl('http://127.0.0.1/private'), false);
   assert.equal(isAllowedArtworkUrl('not a url'), false);
 
+  const artworkUrl = 'https://lh3.googleusercontent.com/thumb=w544-h544-l90-rj';
   const imageBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
   const fakeFetch = (async () =>
     new Response(imageBytes, {
       status: 200,
       headers: { 'Content-Type': 'image/png', 'Content-Length': '7' },
     })) as typeof fetch;
-  const fetched = await fetchArtwork(
-    'https://lh3.googleusercontent.com/thumb=w544-h544-l90-rj',
-    { fetchImpl: fakeFetch },
-  );
+  const fetched = await fetchArtwork(artworkUrl, { fetchImpl: fakeFetch });
   assert.equal(fetched.contentType, 'image/png');
   assert.deepEqual([...fetched.bytes], [...imageBytes]);
+
+  const rejectCode = (code: string) => (error: unknown) => {
+    assert.equal((error as { code?: string }).code, code);
+    return true;
+  };
+  await assert.rejects(
+    fetchArtwork(artworkUrl, {
+      fetchImpl: (async () =>
+        new Response('<svg></svg>', {
+          status: 200,
+          headers: { 'Content-Type': 'image/svg+xml' },
+        })) as typeof fetch,
+    }),
+    rejectCode('ARTWORK_FAILED'),
+  );
+  await assert.rejects(
+    fetchArtwork(artworkUrl, {
+      fetchImpl: (async () =>
+        new Response('not an image', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        })) as typeof fetch,
+    }),
+    rejectCode('ARTWORK_FAILED'),
+  );
+  await assert.rejects(
+    fetchArtwork(artworkUrl, {
+      fetchImpl: (async () =>
+        new Response(null, {
+          status: 302,
+          headers: { Location: 'https://example.com/other.png' },
+        })) as typeof fetch,
+    }),
+    rejectCode('ARTWORK_FAILED'),
+  );
+  await assert.rejects(
+    fetchArtwork(artworkUrl, {
+      fetchImpl: (async () =>
+        new Response(new Uint8Array(1), {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            'Content-Length': String(5 * 1024 * 1024 + 1),
+          },
+        })) as typeof fetch,
+    }),
+    rejectCode('ARTWORK_TOO_LARGE'),
+  );
+  await assert.rejects(
+    fetchArtwork(artworkUrl, {
+      fetchImpl: (async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1));
+              controller.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          },
+        )) as typeof fetch,
+    }),
+    rejectCode('ARTWORK_TOO_LARGE'),
+  );
 
   const { app, config, session } = createStaticApp();
   const originalFetch = globalThis.fetch;
@@ -269,6 +379,8 @@ test('artwork proxy validates hosts and serves bounded images', async () => {
     assert.equal(proxied.status, 200);
     assert.equal(proxied.headers.get('content-type'), 'image/png');
     assert.equal(proxied.headers.get('cache-control'), 'private, max-age=3600');
+    assert.equal(proxied.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(proxied.headers.get('content-security-policy') ?? '', /default-src 'none'/);
     assert.deepEqual(
       [...new Uint8Array(await proxied.arrayBuffer())],
       [...imageBytes],

@@ -1,8 +1,10 @@
 # API
 
 The server exposes a JSON REST API, a Server-Sent Events endpoint, an audio
-stream endpoint, and static web UI files. All API responses use
-`Cache-Control: no-store`.
+stream endpoint, artwork proxy and static web UI/PWA files. JSON API responses
+use `Cache-Control: no-store`; the `/api/artwork` image proxy uses
+`Cache-Control: private, max-age=3600` and stream/static routes use their own
+cache headers described below.
 
 ## Authentication
 
@@ -44,12 +46,13 @@ Codes currently in use:
   `BAD_COLLECTION`, `BAD_COLLECTION_ID`, `BAD_CONTINUATION`, `BAD_STATE`,
   `BAD_ARTWORK_URL` (400)
 - `TRACK_NOT_FOUND` (404)
-- `TRACK_NOT_PLAYABLE`, `NO_AUDIO_FORMAT`, `EMPTY_COLLECTION` (422)
 - `ARTWORK_TOO_LARGE` (413)
+- `TRACK_NOT_PLAYABLE`, `NO_AUDIO_FORMAT`, `EMPTY_COLLECTION` (422)
+- `ARTWORK_CANCELLED` (499)
 - `YT_UNAVAILABLE` (503)
 - `YT_SEARCH_FAILED`, `YT_INFO_FAILED`, `YT_COLLECTION_FAILED`,
   `DECIPHER_FAILED`, `UPSTREAM_FAILED`, `UPSTREAM_EMPTY`,
-  `TRANSCODE_FAILED` (502)
+  `TRANSCODE_FAILED`, `ARTWORK_FAILED` (502)
 - `INTERNAL_ERROR` (500)
 
 ## Endpoints
@@ -58,7 +61,7 @@ Codes currently in use:
 | --- | --- | --- |
 | `GET` | `/api/health` | Server status, YouTube init state, cookie/PoToken flags, ffmpeg availability, current track. |
 | `GET` | `/api/state` | Saved player snapshot: queue, current index/track, `isPlaying`, `currentTime`. |
-| `POST` | `/api/state/sync` | Idempotently replace the saved snapshot with `{ queue, currentIndex, isPlaying?, currentTime? }`. |
+| `POST` | `/api/state/sync` | Idempotently replace the saved snapshot with `{ queue, currentIndex, isPlaying, currentTime? }`. |
 | `GET` | `/api/queue` | Alias of `/api/state`. |
 | `GET` | `/api/search?q=...&type=...` | Search YouTube Music songs (default) or albums, playlists and artists; returns normalized results. |
 | `GET` | `/api/albums/:id` | Album metadata and tracks. |
@@ -120,10 +123,12 @@ events all use the same payload: the session state plus `currentTrack`:
 The built-in web client (and any client that owns live playback) persists its
 complete local snapshot through `POST /api/state/sync` instead of calling the
 individual queue/player mutation endpoints. `currentTime` is seconds and is
-clamped to the selected track duration; an empty queue forces `currentIndex:
--1` and `isPlaying: false`. Repeating the same snapshot is a no-op (no change
-event/SSE broadcast). On server restart and cold client start the saved queue
-and position are restored with playback paused. The legacy mutation endpoints
+never negative; when the selected track has a known positive `duration` it is
+clamped to that duration, while unknown-duration (`duration: 0`) tracks keep
+the non-negative value. An empty queue forces `currentIndex: -1` and
+`isPlaying: false`. Repeating the same snapshot is a no-op (no change event/SSE
+broadcast). On server restart and cold client start the saved queue and
+position are restored with playback paused. The legacy mutation endpoints
 below remain available for API clients and backwards compatibility.
 
 ### State sync
@@ -139,9 +144,11 @@ below remain available for API clients and backwards compatibility.
 }
 ```
 
-`queue` and `currentIndex` are required; `isPlaying` and `currentTime` are
-optional. Invalid tracks/body return `400 BAD_STATE`. The response is the normal
-state payload (including `currentTrack`).
+`queue` (at most 1000 tracks), `currentIndex` and `isPlaying` are required;
+`currentTime` is optional. Malformed or empty JSON returns `400 BAD_JSON`;
+schema-invalid tracks/body (including an invalid track or more than 1000
+tracks) return `400 BAD_STATE`. The response is the normal state payload
+(including `currentTrack`).
 
 A `Track` has `videoId` (11 characters matching `[A-Za-z0-9_-]`), `title`,
 `artists` (string array, defaults to `["Unknown artist"]`), optional
@@ -251,15 +258,19 @@ adds the returned tracks to its client-owned queue locally.
 
 ### Artwork proxy
 
-`GET /api/artwork?url=<encoded https URL>` fetches an image only from
+`GET /api/artwork?url=<encoded HTTPS URL>` fetches an image only from
 allowlisted thumbnail hosts (`googleusercontent.com`, `ytimg.com`, `ggpht.com`,
-`youtube.com` subdomains, http/https), rejects non-images and images over 5 MiB,
-and returns the bytes with the upstream image content type and
-`Cache-Control: private, max-age=3600`. It exists so Media Session/Lock Screen
-artwork can use an absolute same-origin URL (with the query token when auth is
-enabled). Invalid/unsupported URLs return `400 BAD_ARTWORK_URL`; upstream
-failures return `502 ARTWORK_FAILED`; oversized images return `413
-ARTWORK_TOO_LARGE`.
+`youtube.com` subdomains) over HTTPS with no embedded credentials. Redirects
+and non-raster/same-origin-hostile types are rejected: only `image/jpeg`,
+`image/png`, `image/webp`, `image/gif` and `image/avif` are accepted, with a
+streamed 5 MiB body cap even when `Content-Length` is absent or misleading.
+Responses include `Cache-Control: private, max-age=3600`,
+`X-Content-Type-Options: nosniff` and a restrictive CSP. Invalid/unsupported
+URLs return `400 BAD_ARTWORK_URL`; upstream/type/redirect failures return `502
+ARTWORK_FAILED`; cancelled requests return `499 ARTWORK_CANCELLED`; oversized
+images return `413 ARTWORK_TOO_LARGE`. The proxy exits so Media
+Session/Lock Screen artwork can use an absolute same-origin URL (with the
+query token when auth is enabled).
 
 ### Queue mutations
 

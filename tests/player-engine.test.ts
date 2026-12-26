@@ -394,3 +394,121 @@ test('server snapshots are ignored while playing and adopted paused when idle', 
   // Foreground reconciliation notices a pause that happened in background.
   ctx.player.dispose();
 });
+
+
+test('unequal track durations stay correct after the preloaded element swap', async () => {
+  const ctx = createTestPlayer();
+  ctx.player.addTracks(
+    [
+      track('aaaaaaaaaaa', 'A', 100),
+      track('bbbbbbbbbbb', 'B', 300),
+      track('ccccccccccc', 'C', 200),
+    ],
+    { playNow: true },
+  );
+  await Promise.resolve();
+  assert.equal(ctx.player.getDuration(), 100);
+
+  // Natural end swaps the standby element in as the new active element.
+  ctx.active.currentTime = 98;
+  ctx.active.emit('timeupdate');
+  ctx.active.currentTime = 0.05;
+  ctx.active.emit('timeupdate');
+  await Promise.resolve();
+  assert.equal(ctx.player.getCurrentTrack()?.title, 'B');
+  assert.equal(ctx.player.getDuration(), 300);
+  assert.equal(ctx.standby.duration, 0);
+
+  // Seeking uses the swapped-in track's duration, not the old element's.
+  ctx.player.seek(150);
+  assert.equal(ctx.player.getState().currentTime, 150);
+  assert.equal(ctx.standby.currentTime, 150);
+  ctx.standby.currentTime = 150;
+  ctx.standby.emit('timeupdate');
+  assert.equal(ctx.player.getState().currentTime, 150);
+  assert.equal(ctx.player.getDuration(), 300);
+  ctx.player.dispose();
+});
+
+test('playback position is persisted periodically and on explicit flush', async () => {
+  const ctx = createTestPlayer();
+  ctx.player.addTrack(track('aaaaaaaaaaa', 'A', 100), { playNow: true });
+  await Promise.resolve();
+  assert.equal(ctx.player.getState().isPlaying, true);
+
+  ctx.setNow(6_000);
+  ctx.active.currentTime = 42;
+  ctx.active.emit('timeupdate');
+  assert.equal(ctx.persists.at(-1)?.snapshot.currentTime, 42);
+
+  // Between periodic intervals silence leaves the persisted position alone,
+  // but an explicit foreground/hide flush asks for the latest snapshot.
+  ctx.setNow(7_000);
+  ctx.active.currentTime = 55;
+  ctx.active.emit('timeupdate');
+  const beforeFlush = ctx.persists.length;
+  assert.equal(ctx.player.getState().currentTime, 55);
+  assert.equal(ctx.persists.length, beforeFlush);
+  ctx.player.persistSnapshot();
+  assert.equal(ctx.persists.length, beforeFlush + 1);
+  assert.equal(ctx.persists.at(-1)?.snapshot.currentTime, 55);
+  ctx.player.dispose();
+});
+
+test('stale server snapshots are ignored after a newer sync acknowledgment', async () => {
+  const ctx = createTestPlayer();
+  ctx.player.addTrack(track('aaaaaaaaaaa', 'A', 100), { playNow: true });
+  await Promise.resolve();
+  ctx.player.pause();
+  const sync = ctx.player.getSyncStatus();
+  ctx.player.acknowledgePersist(sync.localRevision, {
+    updatedAt: '2026-01-01T00:00:10.000Z',
+  });
+  assert.equal(ctx.player.getSyncStatus().dirty, false);
+  const before = ctx.player.getState();
+
+  const stale = ctx.player.applyServerSnapshot({
+    queue: [track('bbbbbbbbbbb', 'Old Poll', 100)],
+    currentIndex: 0,
+    isPlaying: false,
+    currentTime: 12,
+    updatedAt: '2026-01-01T00:00:05.000Z',
+  });
+  assert.equal(stale.adopted, false);
+  assert.equal(stale.reason, 'stale');
+  assert.equal(ctx.player.getState(), before);
+
+  const newer = ctx.player.applyServerSnapshot({
+    queue: [track('ccccccccccc', 'Newer', 100)],
+    currentIndex: 0,
+    isPlaying: false,
+    currentTime: 12,
+    updatedAt: '2026-01-01T00:00:11.000Z',
+  });
+  assert.equal(newer.adopted, true);
+  assert.equal(ctx.player.getCurrentTrack()?.title, 'Newer');
+  ctx.player.dispose();
+});
+
+test('foreground reconciliation notices a background pause without auto-resume', async () => {
+  const ctx = createTestPlayer();
+  ctx.player.addTrack(track('aaaaaaaaaaa', 'A', 100), { playNow: true });
+  await Promise.resolve();
+  assert.equal(ctx.player.getState().isPlaying, true);
+  const playsBefore = ctx.active.playCalls;
+
+  // Simulate the OS pausing audio while the page was suspended and the pause
+  // event never reached the page; on foreground the paused state must appear.
+  ctx.active.currentTime = 18;
+  ctx.active.paused = true;
+  ctx.player.reconcileFromAudio();
+  assert.equal(ctx.player.getState().isPlaying, false);
+  assert.equal(ctx.player.getState().currentTime, 18);
+  assert.equal(ctx.player.getStatus().state, 'paused');
+  assert.equal(ctx.active.playCalls, playsBefore);
+
+  await ctx.player.play();
+  assert.equal(ctx.player.getState().isPlaying, true);
+  assert.equal(ctx.active.playCalls, playsBefore + 1);
+  ctx.player.dispose();
+});

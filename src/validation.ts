@@ -75,7 +75,7 @@ export const persistedStateSchema = z.object({
 export const stateSyncBodySchema = z.object({
   queue: z.array(trackSchema).max(1000),
   currentIndex: z.number().int(),
-  isPlaying: z.boolean().optional(),
+  isPlaying: z.boolean(),
   currentTime: z.number().finite().optional(),
 });
 

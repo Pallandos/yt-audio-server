@@ -75,12 +75,16 @@ play/play state and current time. `player.js` holds the state produced by
 All queue/transport commands mutate local state synchronously first: add,
 play/add collection, select, play/pause/toggle, next/previous, remove, move,
 clear, seek and retry. No command waits for a POST response or an SSE echo.
-Every transition calls `onPersist`; `app.js` debounces the latest snapshot
-(200ms) and serializes sync requests. Failed syncs keep the latest snapshot and
-retry with exponential backoff (up to 15s) while the app is alive; foreground
-return/online also retries and `pagehide`/hidden visibility flushes with
-`keepalive` when the body fits browser limits. The server snapshot remains
-best-effort persistence for cold-start restore, not the live playback authority.
+Every transition calls `onPersist`; while playing, `timeupdate` also persists
+the position every ~5 seconds (an elapsed-time interval, no background timer).
+`app.js` debounces the latest snapshot (200ms), serializes sync requests
+through `api()`, and flushes a fresh snapshot on hidden visibility/`pagehide`
+with `keepalive` when the body fits browser limits (if a request is in flight,
+the pending latest snapshot is sent immediately after it rather than dropped).
+Failed syncs keep the latest snapshot and retry with exponential backoff (up to
+15s) while the app is alive; foreground/online also retries. The server
+snapshot remains best-effort persistence for cold-start restore, not the live
+playback authority.
 
 ### Audio elements and track boundary
 
@@ -114,10 +118,12 @@ hidden from the native controls (the app renders custom seek/transport UI):
 
 - `stateFromServer(serverState)` sanitizes the queue/index/time and always
   returns `isPlaying: false`.
-- `reconcileServerState(local, server, { dirty })` ignores snapshots while
-  `local.isPlaying` (`reason: 'playing'`) or while local edits are not yet
-  acknowledged (`dirty`, reason `'dirty'`). Otherwise it adopts the server
-  snapshot as paused unless the state is unchanged. A snapshot claiming
+- `reconcileServerState(local, server, { dirty, lastServerUpdatedAt })` ignores
+  snapshots while `local.isPlaying` (`reason: 'playing'`), while local edits
+  are not yet acknowledged (`dirty`, reason `'dirty'`), or when the server
+  `updatedAt` is older than the last acknowledged snapshot (`reason: 'stale'`),
+  preventing a delayed poll from reverting a sync. Otherwise it adopts the
+  server snapshot as paused unless the state is unchanged. A snapshot claiming
   `isPlaying: true` never starts playback on an idle/cold client.
 - On startup `refreshState()` fetches `/api/state`; the engine adopts it paused
   at the saved queue position/currentTime. SSE `state` events and polling call
@@ -126,8 +132,8 @@ hidden from the native controls (the app renders custom seek/transport UI):
   persisted; once acknowledged, idle snapshots from SSE/another client may be
   adopted paused.
 - `acknowledgePersist(revision, serverState)` clears `dirty` only if the
-  acknowledgment covers the latest local revision, preventing a stale sync
-  response from unblocking reconciliation too early.
+  acknowledgment covers the latest local revision and records
+  `lastServerUpdatedAt` for the stale-snapshot guard.
 
 ## Media Session and interruptions
 
@@ -150,11 +156,13 @@ hidden from the native controls (the app renders custom seek/transport UI):
   next queued track while playing, or stops with an error status, visible hint
   and Retry button when there is no next track. Playback success resets the
   failure counter.
-- On `visibilitychange` (visible), `pageshow` and `online`, `app.js` calls
-  `player.reconcileFromAudio()` (which notices if audio was paused/playing in
-  the background without auto-resuming), re-renders, refreshes health/state
-  (engine ignores snapshot while playing), reconnects SSE if needed, and flushes
-  persistence. Hidden pages flush persistence and do not run playback logic.
+- On `visibilitychange` (visible), `pageshow` and `online`, `app.js` runs
+  `reconcileAfterForeground()`: it calls `player.reconcileFromAudio()` (which
+  notices if audio was paused/playing in the background without
+  auto-resuming), re-renders, refreshes health/state (engine ignores snapshot
+  while playing), reconnects SSE if needed, and flushes persistence. Hidden
+  pages and `pagehide` flush the latest snapshot with `keepalive` and do not
+  run playback logic.
 
 ## Android/desktop and phone UI
 
@@ -199,11 +207,15 @@ At ≤ 820px the client becomes an installable phone shell:
 the client is not playing, it posts `SKIP_WAITING`; if playback is active it
 leaves the waiting worker untouched until a later idle opportunity or the next
 app launch. The page never reloads automatically on `controllerchange`, so an
-iOS background audio session is not interrupted. The worker precaches the
-static shell, uses network-first for navigations and unversioned static files
-and cache-first only for `?v=` versioned assets, bypasses `/api/*` and
-`Range` requests completely, and deletes old `yt-audio-shell-*` caches on
-activate. Offline fallback covers the app shell only, not audio/music.
+iOS background audio session is not interrupted. The server injects the
+current asset hashes (and a version hash also covering `sw.js` itself) into
+the worker, which precaches the shell including the exact versioned
+`/app.js?v=<hash>` and `/style.css?v=<hash>` URLs emitted by `index.html`.
+It uses network-first for navigations and unversioned static files and
+cache-first only for those two content-hashed URLs (arbitrary `?v=` query
+strings stay network-first), bypasses `/api/*` and `Range` requests
+completely, and deletes old `yt-audio-shell-*` caches on activate. Offline
+fallback covers the app shell only, not audio/music.
 
 ## Tests
 
@@ -211,16 +223,21 @@ activate. Offline fallback covers the app shell only, not audio/music.
   snapshot conversion/reconciliation (playing/dirty/unchanged/cold), stream
   error policy and server snapshot shape.
 - `tests/player-engine.test.ts` covers preload + loop-wrap boundary without a
-  new API call, manual seek not wrapping, Media Session control parity,
-  external interruption/no auto-resume, rejected play, stream error retry/skip/
-  stop, ignored snapshots while playing and idle paused adoption.
+  new API call, unequal-duration swap/seek behavior, manual seek not wrapping,
+  Media Session control parity, external interruption/no auto-resume, rejected
+  play, stream error retry/skip/stop, periodic/flush position persistence,
+  stale snapshot rejection, foreground pause reconciliation, ignored snapshots
+  while playing and idle paused adoption.
 - `tests/loop-guard.test.ts`, `tests/media-session.test.ts` cover the isolated
   guard and guarded browser API helpers.
 - `tests/web-queue-dom.test.ts`, `tests/search-web-dom.test.ts` and
   `tests/mobile-web-dom.test.ts` exercise the client in happy-dom via
   `tests/web-dom-helpers.ts` (module loader): queue DOM reuse, search/detail/
-  collection flows, mobile dock tabs/sheet/focus, mini play/pause, seek and
-  local queue reorder/remove + sync persistence.
-- `tests/pwa.test.ts` covers manifest/service-worker/icon/module routes, cache
-  headers, the state-sync endpoint idempotency/persistence and artwork proxy
-  validation/bounds.
+  collection flows, mobile dock tabs/sheet/tab-trap focus restoration, mini
+  play/pause, seek, pagehide position flush, preloaded-swap duration handling
+  and local queue reorder/remove + sync persistence.
+- `tests/pwa.test.ts`, `tests/sw.test.ts` cover manifest/service-worker/icon/
+  module routes, cache headers, the state-sync endpoint idempotency/validation/
+  persistence, artwork proxy host/type/size/redirect validation and a simulated
+  service-worker install/fetch/offline/update flow (including matching
+  versioned precache URLs and API/Range bypass).

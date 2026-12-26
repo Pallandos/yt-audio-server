@@ -174,7 +174,7 @@ test('web search tabs, collection detail, add-all and playlist pagination work',
   (window as unknown as { setInterval: unknown }).setInterval = () => 0;
   (window as unknown as { clearInterval: unknown }).clearInterval = () => undefined;
 
-  await loadWebApp(window);
+  const restoreGlobals = await loadWebApp(window);
   try {
     await wait(20);
     const document = window.document;
@@ -307,6 +307,7 @@ test('web search tabs, collection detail, add-all and playlist pagination work',
       'back from artist album returns to the artist detail',
     );
   } finally {
+    restoreGlobals();
     window.close();
   }
 });

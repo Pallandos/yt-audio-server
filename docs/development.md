@@ -12,8 +12,9 @@
 - Pure logic is kept in testable modules (`src/youtube/formats.ts`,
   `src/http/range.ts`). HTTP errors are raised as `AppError(status, message,
   code, { cause? })`; unhandled errors become 500 responses.
-- Input validation in routes is currently hand-written (`isRecord`,
-  `parseTrack`, `readJsonBody`) even though `zod` is listed as a dependency.
+- Request and stored-snapshot validation uses `zod` schemas in
+  `src/validation.ts`; routes parse bodies/params through them and return
+  structured `AppError` codes.
 
 ## Checks and scripts
 
@@ -37,14 +38,16 @@ thresholds. See [Performance](performance.md) and `perf/README.md`.
 
 - `tests/queue.test.ts`, `tests/state.test.ts`: server snapshot queue
   add/next/move/previous/remove behavior, SQLite persistence/migration across
-  reload with playback paused and saved position, clear, selection/playback
-  transitions, next-at-end stopping, invalid select, legacy JSON migration and
-  corrupt database/snapshot quarantine.
+  reload with playback paused and saved position, schema v1→v2 column
+  migration, clear, selection/playback transitions, next-at-end stopping,
+  invalid select, legacy JSON migration and corrupt database/snapshot
+  quarantine.
 - `tests/http.test.ts`: authorization helper (bearer + query token), `/api/health`
   and `/api/state` with auth middleware and a mocked YouTube service.
-- `tests/pwa.test.ts`: manifest/service-worker/icon/client-module routes and
-  cache headers, `/api/state/sync` idempotency/persistence, artwork proxy
-  validation.
+- `tests/pwa.test.ts`, `tests/sw.test.ts`: manifest/service-worker/icon/
+  client-module routes, cache headers, `/api/state/sync` idempotency/
+  validation/persistence, artwork proxy host/type/size/redirect validation and
+  simulated service-worker install/fetch/offline/update behavior.
 - `tests/player-core.test.ts`, `tests/player-engine.test.ts`,
   `tests/loop-guard.test.ts`, `tests/media-session.test.ts`: pure client queue/
   advance/reconciliation logic, preloaded track-boundary swap, iOS loop guard

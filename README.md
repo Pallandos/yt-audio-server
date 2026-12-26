@@ -1,8 +1,9 @@
 # YT Audio Server
 
 A standalone, audio-only YouTube Music streaming server. A plain Node.js
-service resolves YouTube Music metadata, manages a server-owned queue, and
-streams only audio bytes to a browser or any HTTP client on another device. It
+service resolves YouTube Music metadata, streams only audio bytes to a browser or
+any HTTP client on another device, and keeps a best-effort snapshot of the
+client-owned queue for cold-start restore. It
 runs headlessly (home server, VPS, or Raspberry Pi) without Electron, a display
 server, or a desktop environment.
 

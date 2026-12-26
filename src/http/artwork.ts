@@ -7,6 +7,16 @@ const ALLOWED_ARTWORK_HOSTS = [
   'youtube.com',
 ];
 
+// Raster artwork only. SVG is explicitly rejected so a same-origin response
+// can never execute script in the app's origin.
+const ALLOWED_ARTWORK_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
 const MAX_ARTWORK_BYTES = 5 * 1024 * 1024;
 
 function hostMatchesAllowlist(hostname: string): boolean {
@@ -26,7 +36,7 @@ export function isAllowedArtworkUrl(value: unknown): value is string {
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
   return hostMatchesAllowlist(parsed.hostname);
 }
@@ -36,6 +46,53 @@ export function artworkUpstreamUrl(value: unknown): string {
     throw new AppError(400, 'Invalid or unsupported artwork URL', 'BAD_ARTWORK_URL');
   }
   return value;
+}
+
+async function readBoundedBody(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const body = response.body;
+  if (!body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new AppError(413, 'Artwork image is too large', 'ARTWORK_TOO_LARGE');
+    }
+    return bytes;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancellation failures
+        }
+        throw new AppError(413, 'Artwork image is too large', 'ARTWORK_TOO_LARGE');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 export async function fetchArtwork(
@@ -71,26 +128,36 @@ export async function fetchArtwork(
       'ARTWORK_FAILED',
     );
   }
-  const contentType = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
-  if (!contentType.startsWith('image/')) {
-    throw new AppError(502, 'Artwork upstream is not an image', 'ARTWORK_FAILED');
+  const contentType = (response.headers.get('content-type') ?? '')
+    .split(';')[0]!
+    .trim()
+    .toLowerCase();
+  if (!ALLOWED_ARTWORK_TYPES.has(contentType)) {
+    throw new AppError(
+      502,
+      'Artwork upstream is not a supported raster image',
+      'ARTWORK_FAILED',
+    );
   }
   const declaredLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_ARTWORK_BYTES) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      // ignore cancellation failures
+    }
     throw new AppError(413, 'Artwork image is too large', 'ARTWORK_TOO_LARGE');
   }
   let bytes: Uint8Array;
   try {
-    bytes = new Uint8Array(await response.arrayBuffer());
+    bytes = await readBoundedBody(response, MAX_ARTWORK_BYTES);
   } catch (error) {
+    if (error instanceof AppError) throw error;
     throw new AppError(
       502,
       `Could not read artwork: ${error instanceof Error ? error.message : String(error)}`,
       'ARTWORK_FAILED',
     );
-  }
-  if (bytes.byteLength > MAX_ARTWORK_BYTES) {
-    throw new AppError(413, 'Artwork image is too large', 'ARTWORK_TOO_LARGE');
   }
   return { bytes, contentType };
 }

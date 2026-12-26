@@ -180,3 +180,67 @@ test('corrupt legacy snapshot is set aside without crashing', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('version 1 SQLite databases migrate in place to save playback position', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-state-v1-'));
+  const dbPath = join(dir, 'state.sqlite');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+      CREATE TABLE state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        schema_version INTEGER NOT NULL,
+        current_index INTEGER NOT NULL,
+        is_playing INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO state (id, schema_version, current_index, is_playing, updated_at)
+        VALUES (1, 1, 1, 1, '2026-01-01T00:00:00.000Z');
+      CREATE TABLE queue_items (
+        position INTEGER PRIMARY KEY,
+        track_json TEXT NOT NULL
+      );
+      INSERT INTO queue_items (position, track_json) VALUES
+        (0, '${JSON.stringify(track('aaaaaaaaaaa', 'One'))}'),
+        (1, '${JSON.stringify(track('bbbbbbbbbbb', 'Two'))}');
+    `);
+    db.close();
+
+    const migrated = new SessionStore(dbPath);
+    const state = migrated.getState();
+    assert.deepEqual(
+      state.queue.map((item) => item.title),
+      ['One', 'Two'],
+    );
+    assert.equal(state.currentIndex, 1);
+    assert.equal(state.currentTime, 0);
+    assert.equal(state.isPlaying, false);
+    migrated.syncSnapshot({
+      queue: state.queue,
+      currentIndex: 1,
+      isPlaying: false,
+      currentTime: 33.25,
+    });
+    migrated.close();
+
+    const reopened = new SessionStore(dbPath);
+    assert.equal(reopened.getState().currentTime, 33.25);
+    reopened.close();
+
+    const check = new DatabaseSync(dbPath);
+    const columns = check.prepare('PRAGMA table_info(state)').all() as Array<{
+      name?: string;
+    }>;
+    assert.ok(columns.some((column) => column.name === 'playback_time'));
+    const version = check
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .get('schema_version') as { value?: string } | undefined;
+    assert.equal(version?.value, '2');
+    check.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

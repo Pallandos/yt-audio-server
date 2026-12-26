@@ -42,10 +42,19 @@ test('wall clock catches a wrap when background timeupdate events were throttled
   guard.start(0, 200);
   now = 50_000;
   assert.equal(guard.observe(50, 200), false);
-  // The next timeupdate only arrives after the track should have ended; the
-  // previous observed time is far from duration, but the clock is due.
-  now = 201_000;
-  assert.equal(guard.observe(0.2, 200), true);
+  // The next timeupdate only arrives after the track has ended and the loop
+  // is already 2 seconds into repeating; the clock is due and time moved
+  // backwards, so it must still advance instead of looping again.
+  now = 202_000;
+  assert.equal(guard.observe(2, 200), true);
+
+  const lateGuard = createLoopAdvanceGuard({ now: () => now });
+  now = 0;
+  lateGuard.start(0, 120);
+  now = 119_500;
+  assert.equal(lateGuard.observe(119.5, 120), false);
+  now = 122_000;
+  assert.equal(lateGuard.observe(2, 120), true);
 });
 
 test('inactive/reset guard ignores stale updates and supports stop', () => {

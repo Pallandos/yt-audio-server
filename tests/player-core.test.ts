@@ -165,6 +165,37 @@ test('server snapshots restore paused and never override a playing client', () =
   const same = core.reconcileServerState(cold.state, serverSnapshot);
   assert.equal(same.adopted, false);
   assert.equal(same.reason, 'unchanged');
+
+  // A delayed polling response older than the acknowledged sync must not
+  // revert clean idle state.
+  const stale = core.reconcileServerState(
+    cold.state,
+    {
+      queue: [track('ccccccccccc', 'Stale')],
+      currentIndex: 0,
+      isPlaying: false,
+      currentTime: 2,
+      updatedAt: '2025-12-31T23:59:59.000Z',
+    },
+    { lastServerUpdatedAt: '2026-01-01T00:00:00.000Z' },
+  );
+  assert.equal(stale.adopted, false);
+  assert.equal(stale.reason, 'stale');
+  assert.equal(stale.state, cold.state);
+
+  const newer = core.reconcileServerState(
+    cold.state,
+    {
+      queue: [track('ccccccccccc', 'Newer')],
+      currentIndex: 0,
+      isPlaying: false,
+      currentTime: 2,
+      updatedAt: '2026-01-01T00:00:05.000Z',
+    },
+    { lastServerUpdatedAt: '2026-01-01T00:00:00.000Z' },
+  );
+  assert.equal(newer.adopted, true);
+  assert.equal(core.currentTrackOf(newer.state)?.title, 'Newer');
 });
 
 test('stream error policy retries, then skips or stops', () => {

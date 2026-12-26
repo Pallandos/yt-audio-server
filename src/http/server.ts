@@ -211,6 +211,13 @@ export function createApp(ctx: AppContext): Hono {
         return makeAsset(body, 'text/html; charset=utf-8');
       })()
     : null;
+  const rawSwTemplate = (() => {
+    try {
+      return readFileSync(join(webDir, 'sw.js'), 'utf8');
+    } catch {
+      return null;
+    }
+  })();
   const webVersion = (() => {
     const hash = createHash('sha256');
     const entries = Array.from(staticAssets.entries())
@@ -220,20 +227,23 @@ export function createApp(ctx: AppContext): Hono {
       hash.update(`${publicPath}:${assetHashValue}\n`);
     }
     if (indexAsset) hash.update(`/index.html:${indexAsset.hash}\n`);
+    if (rawSwTemplate) {
+      hash.update(`/sw.js:${assetHash(Buffer.from(rawSwTemplate, 'utf8'))}\n`);
+    }
     return hash.digest('base64url').slice(0, 16);
   })();
-  const swAsset = (() => {
-    try {
-      const template = readFileSync(join(webDir, 'sw.js'), 'utf8');
-      const body = Buffer.from(
-        template.replace(/__SW_VERSION__/g, webVersion),
-        'utf8',
-      );
-      return makeAsset(body, 'text/javascript; charset=utf-8');
-    } catch {
-      return null;
-    }
-  })();
+  const swAsset = rawSwTemplate
+    ? (() => {
+        const body = Buffer.from(
+          rawSwTemplate
+            .replace(/__SW_VERSION__/g, webVersion)
+            .replace(/__APP_HASH__/g, appAsset?.hash ?? '')
+            .replace(/__STYLE_HASH__/g, styleAsset?.hash ?? ''),
+          'utf8',
+        );
+        return makeAsset(body, 'text/javascript; charset=utf-8');
+      })()
+    : null;
 
   if (
     typeof (ctx.stream as { prepare?: unknown } | undefined)?.prepare ===
@@ -320,7 +330,6 @@ export function createApp(ctx: AppContext): Hono {
       versioned: false,
       headers: {
         'Service-Worker-Allowed': '/',
-        'Cache-Control': 'no-cache',
       },
     });
   });

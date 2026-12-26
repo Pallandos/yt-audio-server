@@ -106,7 +106,7 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
   (window as unknown as { setInterval: unknown }).setInterval = () => 0;
   (window as unknown as { clearInterval: unknown }).clearInterval = () => undefined;
 
-  await loadWebApp(window);
+  const restoreGlobals = await loadWebApp(window);
   try {
     await new Promise((resolve) => setTimeout(resolve, 20));
     const queueList = window.document.getElementById('queueList')!;
@@ -206,6 +206,7 @@ test('queue updates reuse rows, images and handlers instead of rebuilding the DO
       `queue=${QUEUE_SIZE} removeUpdateMs=${updateMs.toFixed(2)} fetchCalls=${fetchCalls.length}`,
     );
   } finally {
+    restoreGlobals();
     window.close();
   }
 });

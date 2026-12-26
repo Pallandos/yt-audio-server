@@ -89,7 +89,8 @@ default. The `DATA_DIR` layout is:
 
 ```text
 data/
-  state.json                persisted queue snapshot (queue + currentIndex)
+  state.sqlite              SQLite snapshot (queue, currentIndex, currentTime,
+                            isPlaying; schema v2; legacy state.json migrated once)
   cache/<videoId>.mp3       transcoded audio cache for ffmpeg fallback tracks
 ```
 

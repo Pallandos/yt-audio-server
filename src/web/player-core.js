@@ -223,7 +223,6 @@ export function setPlaying(state, playing) {
 export function nextTrack(state, options = {}) {
   if (state.queue.length === 0 || state.currentIndex < 0) return state;
   const playing = options.playing !== false;
-  const fromEnd = options.fromEnd === true;
   if (state.currentIndex < state.queue.length - 1) {
     return withQueue(
       state,
@@ -236,7 +235,7 @@ export function nextTrack(state, options = {}) {
   return {
     ...state,
     isPlaying: false,
-    currentTime: fromEnd ? 0 : 0,
+    currentTime: 0,
   };
 }
 
@@ -274,12 +273,8 @@ export function setCurrentTime(state, time, duration = 0) {
   };
 }
 
-export function setUpdatedAt(state, updatedAt) {
-  return { ...state, updatedAt: updatedAt ?? null };
-}
-
 export function advanceAfterEnd(state) {
-  return nextTrack(state, { playing: true, fromEnd: true });
+  return nextTrack(state, { playing: true });
 }
 
 export function snapshotForServer(state) {
@@ -314,15 +309,8 @@ export function stateFromServer(serverState) {
   };
 }
 
-export function statesEqual(left, right, options = {}) {
+export function statesEqual(left, right) {
   if (!left || !right) return false;
-  const ignoreUpdatedAt = options.ignoreUpdatedAt !== false;
-  if (
-    !ignoreUpdatedAt &&
-    (left.updatedAt ?? null) !== (right.updatedAt ?? null)
-  ) {
-    return false;
-  }
   if (
     left.currentIndex !== right.currentIndex ||
     left.isPlaying !== right.isPlaying ||
@@ -367,6 +355,15 @@ export function reconcileServerState(
   }
   if (options.dirty === true) {
     return { state: localState, adopted: false, reason: 'dirty' };
+  }
+  const serverUpdatedAt = Date.parse(serverState?.updatedAt ?? '');
+  const lastServerUpdatedAt = Date.parse(options.lastServerUpdatedAt ?? '');
+  if (
+    Number.isFinite(serverUpdatedAt) &&
+    Number.isFinite(lastServerUpdatedAt) &&
+    serverUpdatedAt < lastServerUpdatedAt
+  ) {
+    return { state: localState, adopted: false, reason: 'stale' };
   }
   const candidate = stateFromServer(serverState);
   if (statesEqual(localState, candidate)) {

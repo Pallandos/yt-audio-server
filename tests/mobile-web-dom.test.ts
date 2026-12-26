@@ -39,7 +39,7 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
 
   const tracks = [
     track('aaaaaaaaaaa', 'One More Time', 120),
-    track('bbbbbbbbbbb', 'Aerodynamic', 120),
+    track('bbbbbbbbbbb', 'Aerodynamic', 300),
   ];
   let currentState = {
     queue: tracks,
@@ -107,6 +107,7 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
     pause: () => void;
     load: () => void;
     currentTime: number;
+    dispatchEvent: (event: never) => boolean;
   };
   audio.load = () => undefined;
   audio.play = async () => undefined;
@@ -115,6 +116,7 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
     play: () => Promise<void>;
     pause: () => void;
     load: () => void;
+    currentTime: number;
   };
   nextAudio.load = () => undefined;
   nextAudio.play = async () => undefined;
@@ -127,7 +129,7 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
     removeEventListener() {},
   });
 
-  await loadWebApp(window);
+  const restoreGlobals = await loadWebApp(window);
   try {
     await waitFor(
       () =>
@@ -168,15 +170,36 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
     searchNav.click();
     assert.equal(body.dataset.mobileView, 'search');
 
-    // Mini player opens the full sheet, Escape closes it and restores focus.
+    // Mini player opens the full sheet; focus is trapped inside visible
+    // controls and Escape closes it, restoring focus to the mini player.
+    const btnClear = window.document.getElementById('btnClear') as unknown as HTMLButtonElement;
+    const btnNext = window.document.getElementById('btnNext') as unknown as HTMLButtonElement;
+    const btnRetry = window.document.getElementById('btnRetry') as unknown as HTMLButtonElement;
+    assert.equal(btnRetry.hidden, true);
     miniOpen.click();
     assert.ok(body.classList.contains('player-open'));
     assert.equal(backdrop.hidden, false);
+    assert.equal(window.document.activeElement, btnClose);
+    btnClear.focus();
+    assert.equal(window.document.activeElement, btnClear);
+    window.document.dispatchEvent(
+      new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }) as never,
+    );
+    assert.equal(window.document.activeElement, btnClose);
+    window.document.dispatchEvent(
+      new window.KeyboardEvent('keydown', {
+        key: 'Tab',
+        shiftKey: true,
+        bubbles: true,
+      }) as never,
+    );
+    assert.equal(window.document.activeElement, btnClear);
     window.document.dispatchEvent(
       new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as never,
     );
     assert.equal(body.classList.contains('player-open'), false);
     assert.equal(backdrop.hidden, true);
+    assert.equal(window.document.activeElement, miniOpen);
     miniOpen.click();
     btnClose.click();
     assert.equal(body.classList.contains('player-open'), false);
@@ -195,6 +218,27 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
     );
     assert.equal(audio.currentTime, 60);
     assert.equal(currentTimeEl.textContent, '1:00');
+    assert.equal(miniProgress.style.width, '50.00%');
+
+    // A foreground/hide flush persists the current playback position.
+    audio.currentTime = 72;
+    audio.dispatchEvent(new window.Event('timeupdate') as never);
+    window.dispatchEvent(new window.Event('pagehide') as never);
+    await waitFor(
+      () => syncCalls.at(-1)?.currentTime === 72,
+      'pagehide position flush',
+    );
+
+    // Next swaps to the preloaded 300s track; seeking uses the active
+    // element's duration (not the original paused 120s element).
+    btnNext.click();
+    await waitFor(() => miniTitle.textContent === 'Aerodynamic', 'next track swap');
+    seekBar.value = '500';
+    seekBar.dispatchEvent(
+      new window.Event('change', { bubbles: true }) as never,
+    );
+    assert.equal(nextAudio.currentTime, 150);
+    assert.equal(currentTimeEl.textContent, '2:30');
     assert.equal(miniProgress.style.width, '50.00%');
 
     // Queue reorder and remove work locally from the queue view.
@@ -230,6 +274,7 @@ test('mobile dock, views and player sheet operate the local queue and seek', asy
       ['One More Time'],
     );
   } finally {
+    restoreGlobals();
     window.close();
   }
 });

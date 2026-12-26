@@ -18,6 +18,6 @@ export interface PlayerState {
 export interface PlayerSnapshot {
   queue: Track[];
   currentIndex: number;
-  isPlaying?: boolean;
+  isPlaying: boolean;
   currentTime?: number;
 }
