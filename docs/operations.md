@@ -10,8 +10,13 @@
 - Set `AUTH_TOKEN` whenever the server is reachable by others. The token is
   checked with a timing-safe comparison and accepted as
   `Authorization: Bearer <token>` or `?token=<token>`. The query form is needed
-  by the web UI, SSE, and `<audio>` elements; avoid logging URLs with tokens in
-  a public reverse proxy if that matters to you.
+  by the web UI, SSE, `<audio>` stream/preload elements and Media Session
+  artwork proxy; avoid logging URLs with tokens in a public reverse proxy if
+  that matters to you.
+- For iPhone Home Screen installation/background playback, serve the app over
+  HTTPS with a trusted certificate through a reverse proxy or Tailscale; see
+  [Phone PWA](pwa.md). The service worker caches only same-origin static shell
+  assets and never intercepts `/api/*` or audio Range requests.
 - Cookie files and `data/` are sensitive. The state file contains queue
   metadata, and cache files contain downloaded audio. Treat YouTube cookies as
   passwords: never commit them, and restrict file permissions on the server.
@@ -82,7 +87,8 @@ data/
   cache/<videoId>.mp3      transcoded audio files for combined-only tracks
 ```
 
-- Queue state is stored in SQLite (`state.sqlite`); on startup the queue is
+- Queue snapshot state is stored in SQLite (`state.sqlite`, schema version 2
+  with saved playback position); on startup the queue and saved position are
   restored with playback paused and invalid entries are filtered out. In the
   container this lives in the `/data` volume.
 - Transcode cache files are evicted when they exceed `CACHE_MAX_AGE_MS`
@@ -95,6 +101,6 @@ data/
 ## Operational limitations
 
 See [Development](development.md#known-limitations-and-next-steps) for current
-POC limitations: single shared session, best-effort PoToken generation, JSON
-file persistence, ffmpeg transcode completing before first byte, and expiring
-stream URLs refreshed on demand.
+POC limitations: client-owned playback with one shared snapshot, best-effort
+PoToken generation, iOS PWA background verification, ffmpeg transcode
+completing before first byte, and expiring stream URLs refreshed on demand.

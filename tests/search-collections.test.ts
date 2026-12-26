@@ -641,6 +641,25 @@ test('HTTP API supports typed search, collection details and add-all queueing', 
       ['One More Time', 'Aerodynamic'],
     );
 
+    const resolvedCollection = await app.request('/api/collections/tracks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'album', id: 'MPREb_7ltM34kr0mH' }),
+    });
+    assert.equal(resolvedCollection.status, 200);
+    const resolvedBody = (await resolvedCollection.json()) as {
+      tracks: Array<{ title: string }>;
+      truncated: boolean;
+    };
+    assert.deepEqual(
+      resolvedBody.tracks.map((item) => item.title),
+      ['One More Time', 'Aerodynamic'],
+    );
+    assert.equal(resolvedBody.truncated, false);
+    // Resolving a collection for the client-owned queue does not mutate the
+    // server session snapshot by itself.
+    assert.equal(session.getState().queue.length, 0);
+
     const badAlbumId = await app.request('/api/albums/nope');
     assert.equal(badAlbumId.status, 400);
     assert.equal(

@@ -20,8 +20,11 @@ Electron or the Pear Desktop application and needs no display server.
   selection, Range proxying, refresh logic and ffmpeg fallback.
 - [Player and persistence](player.md) — data model, `SessionStore` queue
   semantics, JSON persistence and change events.
-- [Web client](web-client.md) — the built-in vanilla HTML/JS player, auth flow,
-  audio state sync and UI behavior.
+- [Web client](web-client.md) — the built-in vanilla HTML/JS player modules,
+  client-owned queue, audio state reconciliation, Media Session and mobile UI.
+- [Phone PWA](pwa.md) — HTTPS setup (reverse proxy/Tailscale), iPhone Home
+  Screen installation, background playback design, verification checklist and
+  known iOS limits.
 - [Development](development.md) — tests, typecheck, probe script, conventions,
   known limitations and next steps.
 - [Performance](performance.md) — opt-in benchmarking under `perf/`,
