@@ -26,9 +26,11 @@ import {
   moveQueueBodySchema,
   playBodySchema,
   searchQuerySchema,
+  stateSyncBodySchema,
   trackSchema,
 } from '../validation.js';
 
+import { fetchArtwork } from './artwork.js';
 import { isAuthorized } from './auth.js';
 import { buildHealthPayload } from './health.js';
 import { jsonResponse } from './response.js';
@@ -151,6 +153,28 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
 
   app.get('/api/state', (c) => jsonResponse(statePayload(ctx)));
 
+  app.post('/api/state/sync', async (c) => {
+    const body = parseWithSchema(
+      stateSyncBodySchema,
+      await readJsonObject(c.req.raw),
+      'BAD_STATE',
+    );
+    try {
+      ctx.session.syncSnapshot({
+        queue: body.queue,
+        currentIndex: body.currentIndex,
+        isPlaying: body.isPlaying,
+        ...(body.currentTime !== undefined ? { currentTime: body.currentTime } : {}),
+      });
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new AppError(400, error.message, 'BAD_STATE');
+      }
+      throw error;
+    }
+    return jsonResponse(statePayload(ctx));
+  });
+
   app.get('/api/queue', (c) => jsonResponse(statePayload(ctx)));
 
   app.get('/api/search', async (c) => {
@@ -210,6 +234,48 @@ export function registerApiRoutes(app: Hono, ctx: AppContext): void {
       cacheTtlMs: ctx.config.searchCacheTtlMs,
     });
     return jsonResponse(details);
+  });
+
+  app.post('/api/collections/tracks', async (c) => {
+    const body = parseWithSchema(
+      collectionBodySchema,
+      await readJsonObject(c.req.raw),
+      'BAD_COLLECTION',
+    );
+    const yt = await requireYt(ctx);
+    const { tracks, truncated } = await resolveCollectionTracks(
+      yt,
+      body.type,
+      body.id,
+      {
+        signal: c.req.raw.signal,
+        maxTracks: MAX_COLLECTION_QUEUE_TRACKS,
+      },
+    );
+    if (tracks.length === 0) {
+      throw new AppError(
+        422,
+        'Collection has no playable tracks',
+        'EMPTY_COLLECTION',
+      );
+    }
+    return jsonResponse({ tracks, truncated });
+  });
+
+  app.get('/api/artwork', async (c) => {
+    const { bytes, contentType } = await fetchArtwork(c.req.query('url'), {
+      signal: c.req.raw.signal,
+    });
+    return new Response(Buffer.from(bytes), {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      },
+    });
   });
 
   app.post('/api/queue/collection', async (c) => {

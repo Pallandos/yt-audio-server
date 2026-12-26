@@ -3,10 +3,19 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d1117" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="YT Audio" />
+    <meta name="application-name" content="YT Audio" />
     <title>YT Audio Server</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
     <link rel="stylesheet" href="/style.css" />
   </head>
-  <body>
+  <body data-mobile-view="search">
     <div id="connectionBanner" class="banner" role="alert" hidden>
       <div class="banner-inner">
         <div class="banner-copy">
@@ -39,6 +48,7 @@
 
     <main class="layout">
       <section class="card player">
+        <button id="btnClosePlayer" type="button" class="btn small ghost sheet-close" aria-label="Close player">Close</button>
         <div class="now-playing">
           <div class="art-wrap">
             <img id="currentThumb" alt="" width="96" height="96" decoding="async" hidden />
@@ -51,7 +61,8 @@
             <p id="currentAlbum" class="muted small"></p>
           </div>
         </div>
-        <audio id="audio" controls preload="metadata"></audio>
+        <audio id="audio" preload="metadata" playsinline hidden></audio>
+        <audio id="nextAudio" preload="metadata" playsinline hidden></audio>
         <div class="seek-row">
           <span id="currentTime" class="time">0:00</span>
           <input
@@ -112,11 +123,35 @@
       <section class="card queue">
         <div class="section-head">
           <h3>Queue <span id="queueCount" class="count">0</span></h3>
-          <span class="muted small">Shared server session</span>
+          <span class="muted small">Client-owned · synced snapshot</span>
         </div>
         <ol id="queueList" class="queue-list"></ol>
       </section>
     </main>
+
+    <div id="playerBackdrop" class="player-backdrop" hidden></div>
+    <div id="mobileDock" class="mobile-dock" aria-label="Playback and navigation">
+      <div class="mini-player">
+        <button id="miniOpen" type="button" class="mini-open" aria-label="Open now playing">
+          <span class="mini-art-wrap">
+            <img id="miniThumb" alt="" width="44" height="44" decoding="async" hidden />
+            <span id="miniArtPlaceholder" class="mini-art-placeholder" aria-hidden="true">♪</span>
+          </span>
+          <span class="mini-meta">
+            <span id="miniTitle" class="mini-title">Nothing playing</span>
+            <span id="miniArtists" class="mini-artists">Search to add music</span>
+          </span>
+        </button>
+        <button id="miniToggle" type="button" class="mini-toggle" aria-label="Play" disabled>▶</button>
+      </div>
+      <button id="miniProgressTrack" type="button" class="mini-progress" aria-label="Open player and seek">
+        <span id="miniProgressFill" class="mini-progress-fill"></span>
+      </button>
+      <nav class="mobile-nav" aria-label="App views">
+        <button type="button" class="mobile-nav-btn" data-mobile-view="search" aria-pressed="true">Search</button>
+        <button type="button" class="mobile-nav-btn" data-mobile-view="queue" aria-pressed="false">Queue <span id="mobileQueueCount" class="mobile-count">0</span></button>
+      </nav>
+    </div>
 
     <script type="module" src="/app.js"></script>
   </body>

@@ -68,6 +68,9 @@ YouTube is still initializing (`readiness.ready` is `false` in that phase).
    Open `http://127.0.0.1:26539`, or
    `http://127.0.0.1:26539/?token=change-me` when `AUTH_TOKEN` is set. From
    another device, set `BIND_ADDR=0.0.0.0` (or put a reverse proxy in front).
+   For iPhone Home Screen installation and background playback, publish it
+   behind HTTPS with a trusted certificate (reverse proxy or Tailscale); see
+   [Phone PWA](pwa.md).
 
 4. Follow logs:
 

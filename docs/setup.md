@@ -27,6 +27,13 @@ another device on your network. If you set `AUTH_TOKEN`, open
 `http://<server-ip>:26539/?token=YOUR_TOKEN` so the web client can authenticate
 its API and stream requests.
 
+For Home Screen installation and background/locked-screen playback on an
+iPhone, serve the app over **HTTPS with a trusted certificate** (a reverse
+proxy or Tailscale) and follow [Phone PWA](pwa.md). Plain LAN HTTP works as a
+web page but does not enable service-worker/installable PWA features. Playback
+always requires the phone to reach the running server; there is no offline
+music library.
+
 For a production-style run after building:
 
 ```bash
@@ -82,7 +89,8 @@ default. The `DATA_DIR` layout is:
 
 ```text
 data/
-  state.json                persisted queue snapshot (queue + currentIndex)
+  state.sqlite              SQLite snapshot (queue, currentIndex, currentTime,
+                            isPlaying; schema v2; legacy state.json migrated once)
   cache/<videoId>.mp3       transcoded audio cache for ffmpeg fallback tracks
 ```
 

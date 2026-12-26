@@ -69,6 +69,14 @@ export const persistedStateSchema = z.object({
   version: z.number().int().optional(),
   queue: z.array(z.unknown()).default([]),
   currentIndex: z.number().int().optional(),
+  currentTime: z.number().optional(),
+});
+
+export const stateSyncBodySchema = z.object({
+  queue: z.array(trackSchema).max(1000),
+  currentIndex: z.number().int(),
+  isPlaying: z.boolean(),
+  currentTime: z.number().finite().optional(),
 });
 
 export const addQueueBodySchema = z.object({

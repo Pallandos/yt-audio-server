@@ -1,22 +1,27 @@
 # Architecture
 
 Pear Audio Server is a server-first replacement for running an Electron desktop
-app and capturing its audio output. The server owns search, queue state and
-stream resolution; the browser (or any HTTP client) plays audio-only bytes.
+app and capturing its audio output. The server owns search, metadata and stream
+resolution; the browser (or any HTTP client) owns its live queue and playback
+state, persists a best-effort snapshot to the server for cold-start restore, and
+plays audio-only bytes. The installed web client is a phone-installable PWA
+that keeps playing while locked.
 
 ## Goals
 
 - Run headlessly on a home server, VPS, or Raspberry Pi.
-- Search YouTube Music, manage a server-owned queue, and play tracks on a
-  phone/laptop browser with no video sent to the client.
+- Search YouTube Music, manage a queue, and play tracks on a phone/laptop
+  browser (including a Home Screen PWA in the background) with no video sent
+  to the client.
 - Keep the code small and modular so streaming, auth, persistence and the UI can
   evolve independently.
 
 ## Non-goals for this version
 
 - Multi-user accounts, libraries, or playlists.
-- Multi-device synchronized playback. Multiple clients share queue state, but
-  each client plays independently.
+- Multi-device synchronized playback. Each client owns its active queue; the
+  server snapshot exists for cold-start restore and best-effort persistence,
+  and clients play independently.
 - Gapless playback, crossfade, or transcoding quality presets.
 - A native mobile app.
 - Bypassing YouTube restrictions or public/rebroadcast use.
@@ -30,13 +35,16 @@ Browser / HTTP client                     audio-server (Node.js)
  GET /api/search         ───────────▶   youtube/search.ts
  GET /api/albums|playlists|artists/:id ▶ youtube/collections.ts
  POST /api/queue/collection ─────────▶   youtube/collections.ts + session
- POST /api/queue         ───────────▶   player/session.ts ──▶ data/state.json
- POST /api/player/*      ───────────▶   player/session.ts
- GET /api/events (SSE)   ◀───────────   session change events
+ POST /api/state/sync    ───────────▶   player/session.ts ──▶ data/state.sqlite
+ POST /api/queue/collection ────────▶   server-side queue API (compat)
+ POST /api/collections/tracks ──────▶   resolve collection tracks only
+ GET /api/events (SSE)   ◀───────────   session snapshot change events
  GET /api/stream/:id     ◀──────────▶   youtube/stream.ts
    Range requests                        ├─ youtubei.js getInfo + decipher URL
    audio-only bytes                      ├─ proxy audio-only stream (AAC/Opus)
                                          └─ ffmpeg fallback + disk cache
+ GET /api/artwork?url=   ───────────▶   allowlisted same-origin image proxy
+ GET /manifest.webmanifest, /sw.js, /icons/*  (installable PWA shell)
 ```
 
 1. **YouTube client** (`src/youtube/client.ts`) creates a `youtubei.js`
@@ -51,19 +59,24 @@ Browser / HTTP client                     audio-server (Node.js)
    (with pagination) and artists (top songs plus album cards) into normalized
    tracks and summaries. If a client queues only a `videoId`,
    `getTrackInfo` fills in metadata from `yt.music.getInfo`.
-3. **Queue/session** (`src/player/session.ts`) is a single server-owned session
-   with `queue`, `currentIndex`, and `isPlaying`. Mutations are persisted to
-   `data/state.json` and broadcast to connected SSE clients. On restart the
-   queue is restored paused.
+3. **Queue/session snapshot** (`src/player/session.ts`) keeps the last
+   persisted client-owned snapshot (`queue`, `currentIndex`, `isPlaying`,
+   `currentTime`) in SQLite (`data/state.sqlite`). `POST /api/state/sync`
+   replaces it idempotently and broadcasts changes to SSE clients; on restart
+   and cold start the snapshot is restored paused. The older queue/player
+   mutation routes remain available for API/other clients.
 4. **Audio streaming** (`src/youtube/stream.ts`) resolves an audio-only format
    (AAC/MP4 preferred by default, then Opus/WebM) and proxies ranged bytes from
    googlevideo. If YouTube only returns combined video+audio formats, the stream
    is downloaded through `ffmpeg`, extracted to MP3, cached under `data/cache/`,
    and served with Range support. Only audio bytes reach the client.
-5. **Web UI** (`src/web/`) is a small vanilla HTML/JS/CSS player served by the
-   same process. It uses the REST API for search/queue/control and SSE for state
-   updates. The browser `<audio>` element drives playback and reports
-   play/pause/ended back to the server.
+5. **Web UI / PWA** (`src/web/`) is a small vanilla HTML/CSS/ES-module player
+   served by the same process. Search/fetch calls use the REST API, the
+   `player.js` module owns the live queue/playback engine with two
+   `<audio>` elements (active loop guard + next-track preload), `player-core.js`
+   holds pure queue/reconciliation logic, `media-session.js` wires Lock Screen
+   metadata/controls, and the versioned service worker caches only the static
+   shell. See [Web client](web-client.md) and [Phone PWA](pwa.md).
 
 ## Module map
 
@@ -77,9 +90,9 @@ src/
   context.ts                shared AppContext type
   errors.ts                 AppError with HTTP status/code + errorMessage
   player/
-    types.ts                Track / PlayerState / PersistedState types
-    session.ts              queue state, SQLite persistence, change events
-    prefetch.ts             bounded next-track preparation/cancellation
+    types.ts                Track / PlayerState / PlayerSnapshot types
+    session.ts              snapshot store, idempotent sync, SQLite persistence
+    prefetch.ts             bounded next-track server metadata preparation
   youtube/
     client.ts               Innertube runtime, YouTubeService, per-video tokens
     po-token.ts             BotGuard po-token minter + youtubei.js eval shim
@@ -90,12 +103,23 @@ src/
     formats.ts              pure audio format selection logic
     stream.ts               resolve/proxy/ffmpeg fallback, Range, timing/caches
   http/
-    server.ts               Hono app, static web files, serve()
-    routes.ts               REST + SSE + stream endpoints
+    server.ts               Hono app, static/PWA files, versioned SW, serve()
+    routes.ts               REST + SSE + stream + sync endpoints
+    artwork.ts              allowlisted thumbnail proxy helper
     auth.ts                 optional bearer/query token check
     range.ts                pure single-Range parser
     response.ts             JSON response helper
-  web/                      index.html, app.js, style.css
+  web/
+    index.html              desktop + phone player shell and PWA metadata
+    app.js                  search UI, SSE/health, persistence, mobile dock
+    style.css               desktop layout + phone-first bottom dock/sheet
+    player-core.js          pure queue/advance/reconciliation/error policy
+    player.js               client-owned HTMLAudioElement engine + preload
+    loop-guard.js           isolated iOS loop-and-advance wrap guard
+    media-session.js        guarded Media Session / audioSession helpers
+    manifest.webmanifest    installable app manifest
+    sw.js                   versioned static service worker (never caches API)
+    icons/                  192/512/maskable/apple-touch icons
   util/
     bounded-cache.ts        LRU+TTL cache used for bounded in-memory maps
     cache.ts                transcoded disk cache eviction
@@ -107,8 +131,9 @@ perf/                       opt-in benchmark workloads, baseline snapshots and
 
 The runtime dependencies are `hono` and `@hono/node-server` for HTTP,
 `youtubei.js` for YouTube Music, `bgutils-js` and `happy-dom` for BotGuard
-PoToken generation, and `zod` (present as a dependency, not currently imported
-by the source). Development tooling is `tsx`, `typescript` and `@types/node`.
+PoToken generation, and `zod` (used for request/stored-state validation in
+`src/validation.ts`, `src/http/routes.ts` and `src/player/session.ts`).
+Development tooling is `tsx`, `typescript` and `@types/node`.
 
 ## Process lifecycle
 
@@ -116,7 +141,7 @@ by the source). Development tooling is `tsx`, `typescript` and `@types/node`.
 
 1. Load `.env` if present (`process.loadEnvFile`, errors ignored).
 2. Parse configuration (`loadConfig`) and create `DATA_DIR/cache`.
-3. Construct `SessionStore` (loads `DATA_DIR/state.json`), `YouTubeService`,
+3. Construct `SessionStore` (loads `DATA_DIR/state.sqlite`), `YouTubeService`,
    and `StreamService`, and assemble `AppContext`. The ffmpeg check is lazy and
    cached on first `/api/health` request.
 4. Log a redacted configuration summary (`describeConfig`), and warn if the
@@ -137,8 +162,10 @@ and `ffmpegAvailable` to the HTTP layer.
   `youtubei.js` usage and BotGuard PoToken generation from
   `src/plugins/downloader/main/index.ts`, and the `Platform.shim.eval` URL
   deciphering shim pattern.
-- **Single shared session.** The server owns one queue; clients share its
-  state but each `<audio>` element plays independently.
+- **Client-owned queue with a shared snapshot.** The installed client owns
+  its active queue, playback state and current time; the server stores one
+  best-effort snapshot for cold-start restore. A playing client ignores server
+  snapshots that would replace its queue, stop, seek or start another track.
 - **Audio-only output.** Video bytes are never sent to clients; combined
   formats are only used as input to the ffmpeg fallback.
 - **SQLite state, disk transcode cache.** Queue persistence uses

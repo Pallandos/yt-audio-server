@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
@@ -41,23 +41,73 @@ function assetHash(body: Buffer): string {
   return createHash('sha256').update(body).digest('base64url').slice(0, 16);
 }
 
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+};
+
+function contentTypeFor(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  const extension = dot >= 0 ? fileName.slice(dot).toLowerCase() : '';
+  return CONTENT_TYPES[extension] ?? 'application/octet-stream';
+}
+
+function isCompressible(contentType: string): boolean {
+  return /^(text\/|application\/(?:json|manifest\+json|javascript|xml)|image\/svg)/i.test(
+    contentType,
+  );
+}
+
+function makeAsset(body: Buffer, contentType: string): StaticAsset {
+  const hash = assetHash(body);
+  return {
+    contentType,
+    body,
+    hash,
+    etag: `"${hash}"`,
+  };
+}
+
 function loadAsset(
   webDir: string,
   fileName: string,
   contentType: string,
 ): StaticAsset | null {
   try {
-    const body = readFileSync(join(webDir, fileName));
-    const hash = assetHash(body);
-    return {
-      contentType,
-      body,
-      hash,
-      etag: `"${hash}"`,
-    };
+    return makeAsset(readFileSync(join(webDir, fileName)), contentType);
   } catch {
     return null;
   }
+}
+
+function listWebFiles(webDir: string, current = webDir): string[] {
+  const files: string[] = [];
+  let entries;
+  try {
+    entries = readdirSync(current, { withFileTypes: true });
+  } catch {
+    return files;
+  }
+  for (const entry of entries) {
+    const fullPath = join(current, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...listWebFiles(webDir, fullPath));
+    } else if (entry.isFile()) {
+      files.push(relative(webDir, fullPath).split(sep).join('/'));
+    }
+  }
+  return files;
 }
 
 function versionedIndexHtml(
@@ -98,7 +148,7 @@ function etagMatches(header: string | null, etag: string): boolean {
 function serveAsset(
   request: Request,
   asset: StaticAsset,
-  options: { versioned: boolean },
+  options: { versioned: boolean; headers?: Record<string, string> },
 ): Response {
   const cacheControl = options.versioned
     ? 'public, max-age=31536000, immutable'
@@ -107,6 +157,7 @@ function serveAsset(
     'Cache-Control': cacheControl,
     ETag: asset.etag,
     Vary: 'Accept-Encoding',
+    ...(options.headers ?? {}),
   });
 
   if (etagMatches(request.headers.get('if-none-match'), asset.etag)) {
@@ -116,7 +167,7 @@ function serveAsset(
   headers.set('Content-Type', asset.contentType);
   const acceptEncoding = request.headers.get('accept-encoding') ?? '';
   let body: Buffer | Uint8Array = asset.body;
-  if (/\bgzip\b/i.test(acceptEncoding)) {
+  if (/\bgzip\b/i.test(acceptEncoding) && isCompressible(asset.contentType)) {
     asset.gzip ??= gzipSync(asset.body);
     body = asset.gzip;
     headers.set('Content-Encoding', 'gzip');
@@ -132,12 +183,14 @@ function serveAsset(
 export function createApp(ctx: AppContext): Hono {
   const app = new Hono();
   const webDir = resolveWebDir();
-  const appAsset = loadAsset(
-    webDir,
-    'app.js',
-    'text/javascript; charset=utf-8',
-  );
-  const styleAsset = loadAsset(webDir, 'style.css', 'text/css; charset=utf-8');
+  const staticAssets = new Map<string, StaticAsset>();
+  for (const fileName of listWebFiles(webDir)) {
+    if (fileName === 'index.html' || fileName === 'sw.js') continue;
+    const asset = loadAsset(webDir, fileName, contentTypeFor(fileName));
+    if (asset) staticAssets.set(`/${fileName}`, asset);
+  }
+  const appAsset = staticAssets.get('/app.js') ?? null;
+  const styleAsset = staticAssets.get('/style.css') ?? null;
   const rawIndex = (() => {
     try {
       return readFileSync(join(webDir, 'index.html'), 'utf8');
@@ -155,13 +208,40 @@ export function createApp(ctx: AppContext): Hono {
           ),
           'utf8',
         );
-        const hash = assetHash(body);
-        return {
-          contentType: 'text/html; charset=utf-8',
-          body,
-          hash,
-          etag: `"${hash}"`,
-        } satisfies StaticAsset;
+        return makeAsset(body, 'text/html; charset=utf-8');
+      })()
+    : null;
+  const rawSwTemplate = (() => {
+    try {
+      return readFileSync(join(webDir, 'sw.js'), 'utf8');
+    } catch {
+      return null;
+    }
+  })();
+  const webVersion = (() => {
+    const hash = createHash('sha256');
+    const entries = Array.from(staticAssets.entries())
+      .map(([publicPath, asset]) => [publicPath, asset.hash] as const)
+      .sort(([left], [right]) => left.localeCompare(right));
+    for (const [publicPath, assetHashValue] of entries) {
+      hash.update(`${publicPath}:${assetHashValue}\n`);
+    }
+    if (indexAsset) hash.update(`/index.html:${indexAsset.hash}\n`);
+    if (rawSwTemplate) {
+      hash.update(`/sw.js:${assetHash(Buffer.from(rawSwTemplate, 'utf8'))}\n`);
+    }
+    return hash.digest('base64url').slice(0, 16);
+  })();
+  const swAsset = rawSwTemplate
+    ? (() => {
+        const body = Buffer.from(
+          rawSwTemplate
+            .replace(/__SW_VERSION__/g, webVersion)
+            .replace(/__APP_HASH__/g, appAsset?.hash ?? '')
+            .replace(/__STYLE_HASH__/g, styleAsset?.hash ?? ''),
+          'utf8',
+        );
+        return makeAsset(body, 'text/javascript; charset=utf-8');
       })()
     : null;
 
@@ -244,19 +324,24 @@ export function createApp(ctx: AppContext): Hono {
     return serveAsset(c.req.raw, indexAsset, { versioned: false });
   });
 
-  app.get('/app.js', (c) => {
-    if (!appAsset) return new Response('Not found', { status: 404 });
-    return serveAsset(c.req.raw, appAsset, {
-      versioned: c.req.query('v') === appAsset.hash,
+  app.get('/sw.js', (c) => {
+    if (!swAsset) return new Response('Not found', { status: 404 });
+    return serveAsset(c.req.raw, swAsset, {
+      versioned: false,
+      headers: {
+        'Service-Worker-Allowed': '/',
+      },
     });
   });
 
-  app.get('/style.css', (c) => {
-    if (!styleAsset) return new Response('Not found', { status: 404 });
-    return serveAsset(c.req.raw, styleAsset, {
-      versioned: c.req.query('v') === styleAsset.hash,
+  for (const [publicPath, asset] of staticAssets) {
+    app.get(publicPath, (c) => {
+      const versioned =
+        (publicPath === '/app.js' || publicPath === '/style.css') &&
+        c.req.query('v') === asset.hash;
+      return serveAsset(c.req.raw, asset, { versioned });
     });
-  });
+  }
 
   app.get('/favicon.ico', (c) => c.body(null, 204));
 
