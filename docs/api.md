@@ -166,7 +166,7 @@ optional `thumbnail` (`string | null`).
 ```json
 {
   "ok": true,
-  "service": "pear-audio-server",
+  "service": "yt-audio-server",
   "version": "0.1.0",
   "authEnabled": false,
   "youtube": { "state": "ready", "cookieConfigured": false, "poTokenConfigured": true, "visitorData": "..." },

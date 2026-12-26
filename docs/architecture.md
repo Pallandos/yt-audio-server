@@ -1,6 +1,6 @@
 # Architecture
 
-Pear Audio Server is a server-first replacement for running an Electron desktop
+YT Audio Server is a server-first replacement for running an Electron desktop
 app and capturing its audio output. The server owns search, metadata and stream
 resolution; the browser (or any HTTP client) owns its live queue and playback
 state, persists a best-effort snapshot to the server for cold-start restore, and
@@ -158,8 +158,8 @@ and `ffmpegAvailable` to the HTTP layer.
 ## Design constraints
 
 - **Standalone package.** This repository does not depend on Electron or the
-  desktop app's plugin system. Useful prior art was borrowed from Pear Desktop:
-  `youtubei.js` usage and BotGuard PoToken generation from
+  desktop app's plugin system. Useful prior art was borrowed from desktop
+  clients: `youtubei.js` usage and BotGuard PoToken generation from
   `src/plugins/downloader/main/index.ts`, and the `Platform.shim.eval` URL
   deciphering shim pattern.
 - **Client-owned queue with a shared snapshot.** The installed client owns

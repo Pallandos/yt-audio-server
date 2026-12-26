@@ -1,9 +1,9 @@
-# Pear Audio Server documentation
+# YT Audio Server documentation
 
-Pear Audio Server is a standalone, audio-only YouTube Music streaming server.
+YT Audio Server is a standalone, audio-only YouTube Music streaming server.
 A plain Node.js service resolves YouTube Music metadata and streams only audio
 bytes to a browser or any HTTP client on another device. It does not import
-Electron or the Pear Desktop application and needs no display server.
+Electron or a desktop application and needs no display server.
 
 ## Documentation
 

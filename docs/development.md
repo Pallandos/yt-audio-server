@@ -8,7 +8,7 @@
   compiles with `rootDir "."` to `dist/`, and enables source maps.
 - Tests use the built-in `node:test` runner via `tsx --test`; they must stay
   network-free by mocking YouTube/stream dependencies.
-- Keep the package standalone: do not import Electron or Pear Desktop code.
+- Keep the package standalone: do not import Electron or desktop app code.
 - Pure logic is kept in testable modules (`src/youtube/formats.ts`,
   `src/http/range.ts`). HTTP errors are raised as `AppError(status, message,
   code, { cause? })`; unhandled errors become 500 responses.
@@ -132,4 +132,4 @@ response is not OK.
   refreshed on demand; `403` responses trigger one refresh.
 - **Possible next steps:** per-user queues, synced clients over WebSocket,
   library/playlist import, HLS/transcode quality controls, offline downloads,
-  and optional integration with Pear Desktop's API-server conventions.
+  and optional integration with desktop client API-server conventions.

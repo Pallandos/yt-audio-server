@@ -78,7 +78,7 @@ Platform.shim.eval = (data, env) => {
 }
 ```
 
-This mirrors the evaluator used by the Pear Desktop downloader plugin.
+This mirrors the evaluator used by desktop downloader plugins.
 
 ## Search, collections and track info
 
