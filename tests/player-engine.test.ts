@@ -487,6 +487,20 @@ test('stale server snapshots are ignored after a newer sync acknowledgment', asy
   });
   assert.equal(newer.adopted, true);
   assert.equal(ctx.player.getCurrentTrack()?.title, 'Newer');
+
+  // An acknowledgment for an older timestamp never moves the guard backwards.
+  ctx.player.acknowledgePersist(9999, {
+    updatedAt: '2026-01-01T00:00:09.000Z',
+  });
+  const equalTimestamp = ctx.player.applyServerSnapshot({
+    queue: [track('ddddddddddd', 'Equal', 100)],
+    currentIndex: 0,
+    isPlaying: false,
+    currentTime: 4,
+    updatedAt: '2026-01-01T00:00:11.000Z',
+  });
+  assert.equal(equalTimestamp.adopted, false);
+  assert.equal(equalTimestamp.reason, 'stale');
   ctx.player.dispose();
 });
 

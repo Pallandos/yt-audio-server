@@ -120,6 +120,10 @@ events all use the same payload: the session state plus `currentTrack`:
 }
 ```
 
+`updatedAt` advances strictly monotonically on every change (even for rapid
+mutations within the same millisecond), which the web client uses to reject
+stale responses.
+
 The built-in web client (and any client that owns live playback) persists its
 complete local snapshot through `POST /api/state/sync` instead of calling the
 individual queue/player mutation endpoints. `currentTime` is seconds and is
@@ -267,10 +271,12 @@ streamed 5 MiB body cap even when `Content-Length` is absent or misleading.
 Responses include `Cache-Control: private, max-age=3600`,
 `X-Content-Type-Options: nosniff` and a restrictive CSP. Invalid/unsupported
 URLs return `400 BAD_ARTWORK_URL`; upstream/type/redirect failures return `502
-ARTWORK_FAILED`; cancelled requests return `499 ARTWORK_CANCELLED`; oversized
-images return `413 ARTWORK_TOO_LARGE`. The proxy exits so Media
-Session/Lock Screen artwork can use an absolute same-origin URL (with the
-query token when auth is enabled).
+ARTWORK_FAILED`; cancelled requests return `499 ARTWORK_CANCELLED` (including
+aborts while the response body is streaming); oversized images return `413
+ARTWORK_TOO_LARGE`. Failed, redirected or unsupported responses cancel their
+upstream body instead of buffering it. The proxy exists so Media Session/Lock
+Screen artwork can use an absolute same-origin URL (with the query token when
+auth is enabled).
 
 ### Queue mutations
 

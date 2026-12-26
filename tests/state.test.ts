@@ -244,3 +244,32 @@ test('version 1 SQLite databases migrate in place to save playback position', ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('server change timestamps increase monotonically even within the same millisecond', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'yt-audio-state-monotonic-'));
+  try {
+    const session = new SessionStore(join(dir, 'state.sqlite'));
+    const one = track('aaaaaaaaaaa', 'One');
+    const two = track('bbbbbbbbbbb', 'Two');
+    let previous = '';
+    let flip = false;
+    for (let index = 0; index < 20; index += 1) {
+      flip = !flip;
+      const state = session.syncSnapshot({
+        queue: [flip ? one : two],
+        currentIndex: 0,
+        isPlaying: flip,
+        currentTime: index,
+      });
+      assert.ok(
+        previous === '' || state.updatedAt > previous,
+        `updatedAt ${state.updatedAt} should be greater than ${previous}`,
+      );
+      previous = state.updatedAt;
+    }
+    session.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

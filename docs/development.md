@@ -54,9 +54,10 @@ thresholds. See [Performance](performance.md) and `perf/README.md`.
   vs manual seeks, Media Session controls/metadata, interruption/rejected play
   and stream retry/skip/stop behavior.
 - `tests/web-queue-dom.test.ts`, `tests/search-web-dom.test.ts`,
-  `tests/mobile-web-dom.test.ts`: happy-dom client tests (queue row reuse,
-  search/collection detail UI, mobile dock/sheet/views, seek and local queue
-  edits persisted through the sync endpoint).
+  `tests/mobile-web-dom.test.ts`, `tests/web-persist-dom.test.ts`: happy-dom
+  client tests (queue row reuse, search/collection detail UI, mobile dock/
+  sheet/views/focus trap, seek, local queue edits and in-flight/failed
+  keepalive persistence through the sync endpoint).
 - `tests/stream-utils.test.ts`: audio format selection preferences and combined
   fallback, error when no audio exists, and `parseByteRange` for open, closed,
   suffix, clamping and invalid ranges.

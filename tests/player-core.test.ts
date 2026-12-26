@@ -183,6 +183,23 @@ test('server snapshots restore paused and never override a playing client', () =
   assert.equal(stale.reason, 'stale');
   assert.equal(stale.state, cold.state);
 
+  // Equal-timestamp snapshots with different state are also stale (a server
+  // mutation always advances updatedAt monotonically).
+  const equalTimestamp = core.reconcileServerState(
+    cold.state,
+    {
+      queue: [track('eeeeeeeeeee', 'Equal Timestamp')],
+      currentIndex: 0,
+      isPlaying: false,
+      currentTime: 2,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+    { lastServerUpdatedAt: '2026-01-01T00:00:00.000Z' },
+  );
+  assert.equal(equalTimestamp.adopted, false);
+  assert.equal(equalTimestamp.reason, 'stale');
+  assert.equal(equalTimestamp.state, cold.state);
+
   const newer = core.reconcileServerState(
     cold.state,
     {

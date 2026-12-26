@@ -64,3 +64,27 @@ test('inactive/reset guard ignores stale updates and supports stop', () => {
   guard.stop();
   assert.equal(guard.observe(0.1, 100), false);
 });
+
+
+test('manual seek into the last moments still detects a wrap before the next timeupdate', () => {
+  let now = 99_000;
+  const guard = createLoopAdvanceGuard({ now: () => now });
+  guard.start(0, 100);
+  guard.observe(50, 100);
+  guard.markManualSeek();
+  guard.noteSeek(99.5, 100);
+  now = 100_200;
+  assert.equal(guard.observe(0.1, 100), true);
+});
+
+test('late pre-wrap timeupdate delivery does not hide a delayed post-wrap event', () => {
+  let now = 100_000;
+  const guard = createLoopAdvanceGuard({ now: () => now });
+  guard.start(0, 120);
+  guard.observe(100, 120);
+  // A pre-wrap update is delivered very late, shifting the wall-clock estimate.
+  now = 121_000;
+  assert.equal(guard.observe(119, 120), false);
+  now = 124_000;
+  assert.equal(guard.observe(2, 120), true);
+});

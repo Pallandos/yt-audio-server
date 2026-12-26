@@ -297,16 +297,28 @@ test('artwork proxy validates hosts and serves bounded images', async () => {
     assert.equal((error as { code?: string }).code, code);
     return true;
   };
+  let svgCancelled = false;
   await assert.rejects(
     fetchArtwork(artworkUrl, {
       fetchImpl: (async () =>
-        new Response('<svg></svg>', {
-          status: 200,
-          headers: { 'Content-Type': 'image/svg+xml' },
-        })) as typeof fetch,
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('<svg></svg>'));
+            },
+            cancel() {
+              svgCancelled = true;
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'image/svg+xml' },
+          },
+        )) as typeof fetch,
     }),
     rejectCode('ARTWORK_FAILED'),
   );
+  assert.equal(svgCancelled, true, 'unsupported image type should cancel body');
   await assert.rejects(
     fetchArtwork(artworkUrl, {
       fetchImpl: (async () =>
@@ -317,16 +329,94 @@ test('artwork proxy validates hosts and serves bounded images', async () => {
     }),
     rejectCode('ARTWORK_FAILED'),
   );
+  let redirectMode: string | undefined;
+  let redirectCancelled = false;
   await assert.rejects(
     fetchArtwork(artworkUrl, {
-      fetchImpl: (async () =>
-        new Response(null, {
-          status: 302,
-          headers: { Location: 'https://example.com/other.png' },
-        })) as typeof fetch,
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        redirectMode = init?.redirect;
+        return new Response(
+          new ReadableStream({
+            cancel() {
+              redirectCancelled = true;
+            },
+          }),
+          {
+            status: 302,
+            headers: { Location: 'https://example.com/other.png' },
+          },
+        );
+      }) as typeof fetch,
     }),
     rejectCode('ARTWORK_FAILED'),
   );
+  assert.equal(redirectMode, 'manual');
+  assert.equal(redirectCancelled, true, 'non-OK response body should be cancelled');
+
+  // Already-aborted signal after fetch response cancels body and reports 499.
+  {
+    const controller = new AbortController();
+    controller.abort();
+    let cancelled = false;
+    await assert.rejects(
+      fetchArtwork(artworkUrl, {
+        signal: controller.signal,
+        fetchImpl: (async () =>
+          new Response(
+            new ReadableStream({
+              start(streamController) {
+                streamController.enqueue(new Uint8Array([1, 2, 3]));
+              },
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'image/png' },
+            },
+          )) as typeof fetch,
+      }),
+      rejectCode('ARTWORK_CANCELLED'),
+    );
+    assert.equal(cancelled, true);
+  }
+
+  // Aborting while the response body is streaming returns 499, not 502.
+  {
+    const controller = new AbortController();
+    let secondReadStarted: (() => void) | undefined;
+    const waitForSecondRead = new Promise<void>((resolve) => {
+      secondReadStarted = resolve;
+    });
+    let cancelled = false;
+    const promise = fetchArtwork(artworkUrl, {
+      signal: controller.signal,
+      fetchImpl: (async () =>
+        new Response(
+          new ReadableStream({
+            start(streamController) {
+              streamController.enqueue(new Uint8Array([1, 2, 3]));
+            },
+            pull() {
+              secondReadStarted?.();
+              return new Promise<void>(() => undefined);
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          },
+        )) as typeof fetch,
+    });
+    await waitForSecondRead;
+    controller.abort();
+    await assert.rejects(promise, rejectCode('ARTWORK_CANCELLED'));
+    assert.equal(cancelled, true);
+  }
   await assert.rejects(
     fetchArtwork(artworkUrl, {
       fetchImpl: (async () =>

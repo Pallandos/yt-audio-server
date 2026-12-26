@@ -137,6 +137,18 @@ export function createPlayer(options) {
     onHint(hintText);
   }
 
+  function advanceServerUpdatedAt(value) {
+    if (typeof value !== 'string') return;
+    const nextTime = Date.parse(value);
+    const lastTime = Date.parse(lastServerUpdatedAt ?? '');
+    if (
+      Number.isFinite(nextTime) &&
+      (!Number.isFinite(lastTime) || nextTime >= lastTime)
+    ) {
+      lastServerUpdatedAt = value;
+    }
+  }
+
   function queuePersist() {
     if (disposed) return;
     dirty = true;
@@ -464,14 +476,11 @@ export function createPlayer(options) {
     const track = currentTrackOf(state);
     if (!track) {
       playAttempt += 1;
-      quietPause(active);
-      guard.stop();
+      pauseSideEffects();
       clearActiveSource();
-      clearStandby();
       failureVideoId = null;
       failureCount = 0;
       setStatus('idle', 'Idle');
-      mediaSession?.setPlaybackState?.('paused');
       emitStateChange(reason, { persist });
       updateTimeCallback(0);
       return Promise.resolve(false);
@@ -1012,19 +1021,13 @@ export function createPlayer(options) {
       lastServerUpdatedAt,
     });
     if (!result.adopted) {
-      if (result.reason === 'unchanged' && typeof serverState?.updatedAt === 'string') {
-        const nextTime = Date.parse(serverState.updatedAt);
-        const lastTime = Date.parse(lastServerUpdatedAt ?? '');
-        if (Number.isFinite(nextTime) && (!Number.isFinite(lastTime) || nextTime >= lastTime)) {
-          lastServerUpdatedAt = serverState.updatedAt;
-        }
+      if (result.reason === 'unchanged') {
+        advanceServerUpdatedAt(serverState?.updatedAt);
       }
       return { adopted: false, reason: result.reason };
     }
     state = result.state;
-    if (typeof serverState?.updatedAt === 'string') {
-      lastServerUpdatedAt = serverState.updatedAt;
-    }
+    advanceServerUpdatedAt(serverState?.updatedAt);
     dirty = false;
     failureVideoId = null;
     failureCount = 0;
@@ -1032,11 +1035,9 @@ export function createPlayer(options) {
     const track = currentTrackOf(state);
     if (!track) {
       playAttempt += 1;
-      quietPause(active);
+      pauseSideEffects();
       clearActiveSource();
-      clearStandby();
       setStatus('idle', 'Idle');
-      mediaSession?.setPlaybackState?.('paused');
       emitStateChange('server-snapshot', { persist: false });
       updateTimeCallback(0);
       return { adopted: true, reason: 'adopted' };
@@ -1107,9 +1108,7 @@ export function createPlayer(options) {
   }
 
   function acknowledgePersist(revision, serverState) {
-    if (typeof serverState?.updatedAt === 'string') {
-      lastServerUpdatedAt = serverState.updatedAt;
-    }
+    advanceServerUpdatedAt(serverState?.updatedAt);
     if (Number.isInteger(revision) && revision >= localRevision) {
       dirty = false;
     }

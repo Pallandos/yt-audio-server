@@ -67,7 +67,9 @@ and on a cold client start. The SQLite schema is version 2 (adds a
 - Every mutation persists queue rows and the state row (including
   `playback_time`) in one SQLite transaction; persistence errors are logged, not
   thrown.
-- `updatedAt` is refreshed on every change (load also sets it to now).
+- `updatedAt` is refreshed on every change and advances strictly monotonically
+(if the wall clock has not advanced, 1 ms is added) so clients can order
+snapshots; load sets it to now.
 - Attached server next-track prefetch (`src/player/prefetch.ts`) listens to
   `change` and warms metadata/stream URL resolution for only the next track
   while `isPlaying` is true (never fetching audio bytes); queue/playback

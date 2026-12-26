@@ -356,18 +356,18 @@ export function reconcileServerState(
   if (options.dirty === true) {
     return { state: localState, adopted: false, reason: 'dirty' };
   }
+  const candidate = stateFromServer(serverState);
+  if (statesEqual(localState, candidate)) {
+    return { state: localState, adopted: false, reason: 'unchanged' };
+  }
   const serverUpdatedAt = Date.parse(serverState?.updatedAt ?? '');
   const lastServerUpdatedAt = Date.parse(options.lastServerUpdatedAt ?? '');
   if (
     Number.isFinite(serverUpdatedAt) &&
     Number.isFinite(lastServerUpdatedAt) &&
-    serverUpdatedAt < lastServerUpdatedAt
+    serverUpdatedAt <= lastServerUpdatedAt
   ) {
     return { state: localState, adopted: false, reason: 'stale' };
-  }
-  const candidate = stateFromServer(serverState);
-  if (statesEqual(localState, candidate)) {
-    return { state: localState, adopted: false, reason: 'unchanged' };
   }
   return { state: candidate, adopted: true, reason: 'adopted' };
 }

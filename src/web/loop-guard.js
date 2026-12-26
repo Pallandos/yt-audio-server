@@ -19,6 +19,7 @@ export function createLoopAdvanceGuard(options = {}) {
 
   let previousTime = 0;
   let manualSeek = false;
+  let manualSeekTarget = null;
   let expectedWrapAtMs = null;
   let active = false;
 
@@ -36,6 +37,7 @@ export function createLoopAdvanceGuard(options = {}) {
     reset(time = 0) {
       previousTime = Number.isFinite(time) ? Math.max(0, time) : 0;
       manualSeek = false;
+      manualSeekTarget = null;
       expectedWrapAtMs = null;
       active = false;
     },
@@ -45,21 +47,25 @@ export function createLoopAdvanceGuard(options = {}) {
       active = true;
       previousTime = Number.isFinite(currentTime) ? Math.max(0, currentTime) : 0;
       manualSeek = false;
+      manualSeekTarget = null;
       scheduleFrom(previousTime, duration);
     },
 
     /** Call before applying a user or Media Session seek. */
     markManualSeek() {
       manualSeek = true;
+      manualSeekTarget = null;
     },
 
     clearManualSeek() {
       manualSeek = false;
+      manualSeekTarget = null;
     },
 
     /** Call after a programmatic/loadedmetadata seek completes. */
     noteSeek(time, duration) {
       previousTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+      if (manualSeek) manualSeekTarget = previousTime;
       scheduleFrom(previousTime, duration);
     },
 
@@ -82,8 +88,23 @@ export function createLoopAdvanceGuard(options = {}) {
         expectedWrapAtMs = null;
         return false;
       }
+      const wrappedBack = current + 0.05 < previous;
       if (manualSeek) {
         manualSeek = false;
+        const target = manualSeekTarget;
+        manualSeekTarget = null;
+        const targetNearEnd =
+          target !== null &&
+          target > restartSeconds &&
+          target >= Math.max(0, dur - nearEndSeconds);
+        // A seek into the last moments of a track can wrap before the next
+        // timeupdate arrives; treat that backwards jump as a genuine wrap
+        // rather than swallowing it as the manual seek itself.
+        if (targetNearEnd && wrappedBack) {
+          active = false;
+          expectedWrapAtMs = null;
+          return true;
+        }
         scheduleFrom(current, dur);
         return false;
       }
@@ -95,16 +116,14 @@ export function createLoopAdvanceGuard(options = {}) {
       const clockDue =
         expectedWrapAtMs !== null &&
         nowMs >= expectedWrapAtMs - wrapToleranceMs;
-      const wrappedBack = current + 0.05 < previous;
+      // Any non-manual backwards jump from beyond the start window is the loop
+      // wrap. This also covers throttled delivery where the first post-wrap
+      // timeupdate arrives seconds into the repeated track, or a late
+      // pre-wrap update shifted the wall-clock estimate.
+      const backwardsWrap = previous > restartSeconds && wrappedBack;
       const classicWrap =
         nearStart && previous > restartSeconds && (nearEnd || clockDue);
-      // If background throttling delivers the first post-wrap timeupdate
-      // several seconds into the looped track, the start window has passed;
-      // the wall clock being due plus a backwards time jump still identifies
-      // the wrap so the track advances instead of looping again.
-      const delayedClockWrap =
-        clockDue && previous > restartSeconds && wrappedBack;
-      if (classicWrap || delayedClockWrap) {
+      if (backwardsWrap || classicWrap) {
         active = false;
         expectedWrapAtMs = null;
         return true;

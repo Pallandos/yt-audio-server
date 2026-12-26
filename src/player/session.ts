@@ -433,7 +433,10 @@ export class SessionStore extends EventEmitter {
   }
 
   #changed() {
-    this.#state.updatedAt = new Date().toISOString();
+    const now = Date.now();
+    const previous = Date.parse(this.#state.updatedAt);
+    const next = Number.isFinite(previous) && now <= previous ? previous + 1 : now;
+    this.#state.updatedAt = new Date(next).toISOString();
     this.#persist();
     this.emit('change', this.getState());
   }

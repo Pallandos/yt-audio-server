@@ -77,14 +77,17 @@ play/add collection, select, play/pause/toggle, next/previous, remove, move,
 clear, seek and retry. No command waits for a POST response or an SSE echo.
 Every transition calls `onPersist`; while playing, `timeupdate` also persists
 the position every ~5 seconds (an elapsed-time interval, no background timer).
-`app.js` debounces the latest snapshot (200ms), serializes sync requests
-through `api()`, and flushes a fresh snapshot on hidden visibility/`pagehide`
-with `keepalive` when the body fits browser limits (if a request is in flight,
-the pending latest snapshot is sent immediately after it rather than dropped).
-Failed syncs keep the latest snapshot and retry with exponential backoff (up to
-15s) while the app is alive; foreground/online also retries. The server
-snapshot remains best-effort persistence for cold-start restore, not the live
-playback authority.
+`app.js` debounces the latest snapshot (200ms) and serializes sync requests
+through `api()`. On hidden visibility/`pagehide` it captures the current
+position immediately and sends a `keepalive` request when the body fits browser
+limits. If a sync is already in flight, that older request is aborted and the
+fresh keepalive snapshot is sent immediately (generation-guarded so a late
+response from the superseded request is ignored), rather than being deferred to
+a retry timer that will not run on unload. Failed syncs keep the latest
+snapshot and retry with exponential backoff (up to 15s) while the app is alive.
+Foreground/`pageshow`/online flushes only retry an already-pending local change
+and do not mark clean state dirty. The server snapshot remains best-effort
+persistence for cold-start restore, not the live playback authority.
 
 ### Audio elements and track boundary
 
@@ -97,10 +100,12 @@ hidden from the native controls (the app renders custom seek/transport UI):
   it raises `preload` to `auto` and calls `load()` so the start of the next
   track is buffered without downloading every future track.
 - At a natural track end the active element wraps because of `loop=true`.
-  `loop-guard.js` detects the end→start wrap (also using a wall-clock fallback
-  for throttled background `timeupdate` events). Manual seeks are marked via
-  `markManualSeek()` and never mistaken for a wrap; a seek to 0 from near the
-  end is explicitly handled.
+  `loop-guard.js` detects the end→start wrap: any non-manual backwards time
+  jump beyond the start window, including throttled late `timeupdate` delivery
+  or a delayed pre-wrap sample. Manual seeks are marked via `markManualSeek()`
+  and `noteSeek()`; a seek to 0 from near the end is never mistaken for a wrap,
+  while a seek into the final moments that wraps before the next `timeupdate`
+  is still advanced.
 - In that same wrap/timeupdate event, `player.js` pauses the old element,
   swaps in the standby element (which already has the next stream URL and
   buffer), resets the guard, updates state locally, starts playback on the
@@ -121,9 +126,10 @@ hidden from the native controls (the app renders custom seek/transport UI):
 - `reconcileServerState(local, server, { dirty, lastServerUpdatedAt })` ignores
   snapshots while `local.isPlaying` (`reason: 'playing'`), while local edits
   are not yet acknowledged (`dirty`, reason `'dirty'`), or when the server
-  `updatedAt` is older than the last acknowledged snapshot (`reason: 'stale'`),
-  preventing a delayed poll from reverting a sync. Otherwise it adopts the
-  server snapshot as paused unless the state is unchanged. A snapshot claiming
+  `updatedAt` is not newer than the last acknowledged snapshot and the state
+  differs (`reason: 'stale'`), preventing a delayed poll from reverting a sync
+  even for equal-millisecond timestamps. Otherwise it adopts the server
+  snapshot as paused unless the state is unchanged. A snapshot claiming
   `isPlaying: true` never starts playback on an idle/cold client.
 - On startup `refreshState()` fetches `/api/state`; the engine adopts it paused
   at the saved queue position/currentTime. SSE `state` events and polling call
@@ -132,8 +138,9 @@ hidden from the native controls (the app renders custom seek/transport UI):
   persisted; once acknowledged, idle snapshots from SSE/another client may be
   adopted paused.
 - `acknowledgePersist(revision, serverState)` clears `dirty` only if the
-  acknowledgment covers the latest local revision and records
-  `lastServerUpdatedAt` for the stale-snapshot guard.
+  acknowledgment covers the latest local revision and advances
+  `lastServerUpdatedAt` monotonically (never backwards) for the stale-snapshot
+  guard.
 
 ## Media Session and interruptions
 
@@ -160,9 +167,9 @@ hidden from the native controls (the app renders custom seek/transport UI):
   `reconcileAfterForeground()`: it calls `player.reconcileFromAudio()` (which
   notices if audio was paused/playing in the background without
   auto-resuming), re-renders, refreshes health/state (engine ignores snapshot
-  while playing), reconnects SSE if needed, and flushes persistence. Hidden
-  pages and `pagehide` flush the latest snapshot with `keepalive` and do not
-  run playback logic.
+  while playing), reconnects SSE if needed, and retries any pending persistence
+  without marking clean state dirty. Hidden pages and `pagehide` capture and
+  flush the latest snapshot with `keepalive` and do not run playback logic.
 
 ## Android/desktop and phone UI
 
@@ -230,12 +237,14 @@ fallback covers the app shell only, not audio/music.
   while playing and idle paused adoption.
 - `tests/loop-guard.test.ts`, `tests/media-session.test.ts` cover the isolated
   guard and guarded browser API helpers.
-- `tests/web-queue-dom.test.ts`, `tests/search-web-dom.test.ts` and
-  `tests/mobile-web-dom.test.ts` exercise the client in happy-dom via
-  `tests/web-dom-helpers.ts` (module loader): queue DOM reuse, search/detail/
+- `tests/web-queue-dom.test.ts`, `tests/search-web-dom.test.ts`,
+  `tests/mobile-web-dom.test.ts` and `tests/web-persist-dom.test.ts` exercise
+  the client in happy-dom via `tests/web-dom-helpers.ts` (module loader with
+  restored globals and app teardown): queue DOM reuse, search/detail/
   collection flows, mobile dock tabs/sheet/tab-trap focus restoration, mini
-  play/pause, seek, pagehide position flush, preloaded-swap duration handling
-  and local queue reorder/remove + sync persistence.
+  play/pause, seek, pagehide position flush, preloaded-swap duration handling,
+  local queue reorder/remove + sync persistence, clean foreground no-op, and
+  keepalive superseding in-flight/failed sync requests.
 - `tests/pwa.test.ts`, `tests/sw.test.ts` cover manifest/service-worker/icon/
   module routes, cache headers, the state-sync endpoint idempotency/validation/
   persistence, artwork proxy host/type/size/redirect validation and a simulated

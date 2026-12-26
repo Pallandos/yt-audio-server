@@ -59,19 +59,18 @@ export async function loadWebApp(
     }
   };
   const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  let disposeApp: (() => void) | undefined;
   try {
-    const module = (await import(`../src/web/app.js?test=${suffix}`)) as {
-      disposeApp?: () => void;
-    };
-    disposeApp = module.disposeApp;
+    await import(`../src/web/app.js?test=${suffix}`);
   } catch (error) {
     restore();
     throw error;
   }
   return () => {
     try {
-      disposeApp?.();
+      const windowRecord = window as unknown as {
+        __ytAudioDispose?: () => void;
+      };
+      windowRecord.__ytAudioDispose?.();
     } catch {
       // ignore teardown failures
     }

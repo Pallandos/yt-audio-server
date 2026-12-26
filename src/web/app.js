@@ -84,7 +84,9 @@ let persistTimer = null;
 let persistInFlight = false;
 let persistRetryTimer = null;
 let persistRetryDelay = 1000;
-let persistKeepaliveRequested = false;
+let persistGeneration = 0;
+let activePersistGeneration = 0;
+let activePersistController = null;
 
 const SEARCH_TYPES = ['song', 'album', 'playlist', 'artist'];
 let searchType = 'song';
@@ -294,10 +296,10 @@ function updateSeekUi(state = appState, info = {}) {
   const duration =
     Number.isFinite(info.duration) && info.duration > 0
       ? info.duration
-      : track.duration > 0
-        ? track.duration
-        : Number.isFinite(engineDuration) && engineDuration > 0
-          ? engineDuration
+      : Number.isFinite(engineDuration) && engineDuration > 0
+        ? engineDuration
+        : track.duration > 0
+          ? track.duration
           : 0;
   const current =
     Number.isFinite(state.currentTime)
@@ -578,38 +580,46 @@ function schedulePersist(snapshot, revision) {
   }, 200);
 }
 
-async function sendPersist(keepalive = false) {
-  if (persistInFlight) {
-    if (keepalive) persistKeepaliveRequested = true;
-    return;
-  }
-  if (!pendingPersist || authRequired) {
-    persistKeepaliveRequested = false;
-    return;
-  }
+async function sendPersist(keepalive = false, { force = false } = {}) {
+  if (persistInFlight && !force) return;
+  if (!pendingPersist || authRequired) return;
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
   const request = pendingPersist;
   pendingPersist = null;
+  const previousController = activePersistController;
   persistInFlight = true;
+  const generation = ++persistGeneration;
+  activePersistGeneration = generation;
+  const controller =
+    typeof AbortController === 'function' ? new AbortController() : null;
+  activePersistController = controller;
+  if (force && previousController) {
+    try {
+      previousController.abort();
+    } catch {
+      // ignore abort failures
+    }
+  }
   const body = JSON.stringify(request.snapshot);
-  const useKeepalive =
-    (keepalive || persistKeepaliveRequested) && body.length < 60000;
-  persistKeepaliveRequested = false;
+  const useKeepalive = keepalive && body.length < 60000;
   try {
     const data = await api('/api/state/sync', {
       method: 'POST',
       ...(useKeepalive ? { keepalive: true } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
       body,
     });
+    if (generation !== activePersistGeneration) return;
     player.acknowledgePersist(request.revision, data);
     persistRetryDelay = 1000;
     if (pendingPersist) {
       schedulePersist(pendingPersist.snapshot, pendingPersist.revision);
     }
   } catch (error) {
+    if (generation !== activePersistGeneration) return;
     if (!pendingPersist || request.revision >= pendingPersist.revision) {
       pendingPersist = request;
     }
@@ -623,12 +633,10 @@ async function sendPersist(keepalive = false) {
       }, delay);
     }
   } finally {
-    persistInFlight = false;
-    if (pendingPersist && !persistRetryTimer && !persistTimer && !authRequired) {
-      if (persistKeepaliveRequested) {
-        persistKeepaliveRequested = false;
-        void sendPersist(true);
-      } else {
+    if (generation === activePersistGeneration) {
+      persistInFlight = false;
+      activePersistController = null;
+      if (pendingPersist && !persistRetryTimer && !persistTimer && !authRequired) {
         persistTimer = setTimeout(() => {
           persistTimer = null;
           void sendPersist(false);
@@ -639,17 +647,34 @@ async function sendPersist(keepalive = false) {
 }
 
 function flushPersist(keepalive = false) {
-  player?.persistSnapshot?.();
+  if (keepalive) {
+    // Hidden/pagehide: capture the current position immediately and supersede
+    // any in-flight request so unload cannot drop this final snapshot.
+    player?.persistSnapshot?.();
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (persistRetryTimer) {
+      clearTimeout(persistRetryTimer);
+      persistRetryTimer = null;
+    }
+    void sendPersist(true, { force: true });
+    return;
+  }
+  // Foreground/idle flush: retry an already-pending local change without
+  // marking clean state dirty.
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  if (keepalive && persistRetryTimer) {
+  if (persistRetryTimer) {
     clearTimeout(persistRetryTimer);
     persistRetryTimer = null;
   }
-  if (keepalive) persistKeepaliveRequested = true;
-  void sendPersist(keepalive);
+  if (pendingPersist && !persistInFlight && !authRequired) {
+    void sendPersist(false);
+  }
 }
 
 function maybeActivateUpdate() {
@@ -1846,7 +1871,7 @@ async function init() {
   initPolling();
 }
 
-export function disposeApp() {
+function disposeApp() {
   stopEvents();
   if (sseRetryTimer) {
     clearTimeout(sseRetryTimer);
@@ -1868,10 +1893,23 @@ export function disposeApp() {
     clearTimeout(persistRetryTimer);
     persistRetryTimer = null;
   }
+  persistGeneration += 1;
+  activePersistGeneration = persistGeneration;
+  try {
+    activePersistController?.abort();
+  } catch {
+    // ignore abort failures
+  }
+  activePersistController = null;
   pendingPersist = null;
   persistInFlight = false;
-  persistKeepaliveRequested = false;
   player?.dispose?.();
+}
+
+// Tests dynamically import app.js with ?test= so they can stop timers and
+// listeners before restoring browser globals; production bundles never get it.
+if (import.meta.url.includes('?test=')) {
+  window.__ytAudioDispose = disposeApp;
 }
 
 void init();
